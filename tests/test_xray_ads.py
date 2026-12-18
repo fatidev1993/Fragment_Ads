@@ -904,13 +904,108 @@ class StorageAndDatabaseTests(unittest.TestCase):
             "systemctl enable --now fragment-ads-feed-update.timer", timer_helper
         )
         self.assertIn(
-            "fetches the saved source URL every three minutes and validates the feed",
+            "systemd fetches the saved source URL and validates the feed",
             timer_helper,
         )
         self.assertIn("A valid changed feed replaces the ads outbound list", timer_helper)
         self.assertIn(
             "An unchanged feed alone does not trigger a config update or restart",
             timer_helper,
+        )
+
+    def test_feed_timer_helper_requires_active_systemd_timer_for_success(self):
+        bash = which("bash")
+        if not bash:
+            self.skipTest("bash is required to exercise the timer helper")
+
+        root = Path(__file__).resolve().parents[1]
+        helper = (root / "scripts" / "enable-feed-timer.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('[[ "${EUID}" -eq 0 ]] ', helper)
+        helper = helper.replace('[[ "${EUID}" -eq 0 ]]', "[[ 1 -eq 1 ]]")
+        helper = helper.replace(
+            "[[ -x /usr/local/sbin/fragment-ads-update-feed ]]",
+            "[[ 1 -eq 1 ]]",
+        )
+        mocks = r"""
+systemctl() {
+    printf '%s\n' "$*" >>"$MOCK_CALLS"
+    case "$1" in
+        daemon-reload) [[ "${MOCK_RELOAD_FAIL:-0}" == 0 ]] ;;
+        enable)
+            [[ "${MOCK_ENABLE_FAIL:-0}" == 0 ]] || return 1
+            [[ "${MOCK_ACTIVE:-1}" != 1 ]] || : >"$MOCK_ACTIVE_MARKER"
+            return 0
+            ;;
+        is-active) [[ -f "$MOCK_ACTIVE_MARKER" ]] ;;
+        *) return 99 ;;
+    esac
+}
+install() { return 0; }
+"""
+
+        def run_helper(*, enable_fail="0", active="1"):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                work = Path(temp_dir)
+                script_dir = work / "bin"
+                units_dir = work / "systemd"
+                script_dir.mkdir()
+                units_dir.mkdir()
+                for name in (
+                    "fragment-ads-feed-update.service",
+                    "fragment-ads-feed-update.timer",
+                ):
+                    (units_dir / name).write_text("", encoding="utf-8")
+                runner = script_dir / "enable-feed-timer-test.sh"
+                runner.write_text(mocks + helper, encoding="utf-8")
+                call_log = work / "systemctl.log"
+                active_marker = work / "active"
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "MOCK_CALLS": str(call_log),
+                        "MOCK_ACTIVE_MARKER": str(active_marker),
+                        "MOCK_ENABLE_FAIL": enable_fail,
+                        "MOCK_ACTIVE": active,
+                    }
+                )
+                result = subprocess.run(
+                    [bash, str(runner)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=env,
+                )
+                calls = call_log.read_text(encoding="utf-8").splitlines()
+                return result, calls
+
+        success, success_calls = run_helper()
+        self.assertEqual(success.returncode, 0, success.stderr)
+        self.assertEqual(
+            success_calls,
+            [
+                "daemon-reload",
+                "enable --now fragment-ads-feed-update.timer",
+                "is-active --quiet fragment-ads-feed-update.timer",
+            ],
+        )
+        self.assertIn("Feed timer is active (systemd cron-equivalent; every three minutes).", success.stdout)
+
+        activation_failure, activation_calls = run_helper(enable_fail="1")
+        self.assertNotEqual(activation_failure.returncode, 0)
+        self.assertIn("ERROR: could not enable and start the feed timer.", activation_failure.stderr)
+        self.assertNotIn("Feed timer is active", activation_failure.stdout)
+        self.assertNotIn("is-active --quiet", activation_calls)
+
+        verification_failure, verification_calls = run_helper(active="0")
+        self.assertNotEqual(verification_failure.returncode, 0)
+        self.assertIn("ERROR: feed timer is not active after enable --now.", verification_failure.stderr)
+        self.assertNotIn("Feed timer is active", verification_failure.stdout)
+        self.assertEqual(
+            verification_calls[-1],
+            "is-active --quiet fragment-ads-feed-update.timer",
         )
 
     def test_installer_resumes_missing_default_template_without_reinstalling(self):
