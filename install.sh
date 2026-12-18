@@ -92,11 +92,17 @@ case "$(uname -m)" in
     *) die "Only x86_64 and ARM64 Ubuntu servers are supported." ;;
 esac
 
-for path in /usr/local/x-ui /etc/x-ui /usr/bin/x-ui \
+for path in /usr/local/x-ui /usr/bin/x-ui \
     /etc/systemd/system/x-ui.service /usr/lib/systemd/system/x-ui.service \
     /lib/systemd/system/x-ui.service; do
     if [[ -e "${path}" || -L "${path}" ]]; then EXISTING=1; fi
 done
+if [[ -e /etc/x-ui || -L /etc/x-ui ]]; then
+    if [[ ! -d /etc/x-ui || -L /etc/x-ui ]] \
+        || [[ -n "$(find /etc/x-ui -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+        EXISTING=1
+    fi
+fi
 if systemctl cat "${SERVICE}" >/dev/null 2>&1 || systemctl is-active --quiet "${SERVICE}"; then
     EXISTING=1
 fi
@@ -122,7 +128,6 @@ if (( EXISTING == 1 )); then
     if systemctl is-active --quiet "${SERVICE}"; then SERVICE_WAS_ACTIVE=1; fi
     printf 'Compatible Sanaei installation detected; panel installation and upgrade are skipped.\n'
 else
-    install -d -o root -g root -m 0700 /etc/x-ui
     command -v apt-get >/dev/null || die "apt-get is required."
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
@@ -158,6 +163,7 @@ else
         --archive "${TMP_DIR}/${archive_name}" \
         --destination "${STAGE_DIR}" --arch "${RELEASE_ARCH}"
 
+    install -d -o root -g root -m 0700 /etc/x-ui
     install -d -o root -g root -m 0700 /etc/x-ui/backups
     install -d -o root -g root -m 0755 "${ASSET_DIR}"
     install -o root -g root -m 0644 "${STAGE_DIR}/x-ui/bin/geoip.dat" "${ASSET_DIR}/geoip.dat"
