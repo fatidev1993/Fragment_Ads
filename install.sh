@@ -127,8 +127,8 @@ else
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get install -y --no-install-recommends ca-certificates curl jq python3 tar
-    python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' \
-        || die "Python 3.8 or newer is required."
+    python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' \
+        || die "Python 3.10 or newer is required."
     TMP_DIR="$(mktemp -d)"
     STAGE_DIR="$(mktemp -d /usr/local/.xui-stage.XXXXXX)"
     release_json="${TMP_DIR}/release.json"
@@ -144,9 +144,8 @@ else
         '.assets[] | select(.name == $name) | .browser_download_url' "${release_json}")" \
         || die "The official release has no asset for this architecture."
     release_digest="$(jq -er --arg name "${archive_name}" \
-        '.assets[] | select(.name == $name) | .digest \
-         | select(type == "string" and test("^sha256:[0-9a-f]{64}$")) \
-         | ltrimstr("sha256:")' "${release_json}")" \
+        '.assets[] | select(.name == $name) | .digest | select(type == "string" and test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")' \
+        "${release_json}")" \
         || die "The pinned Sanaei release has no valid GitHub SHA-256 asset digest."
     expected_url="https://github.com/MHSanaei/3x-ui/releases/download/${release_tag}/${archive_name}"
     [[ "${release_url}" == "${expected_url}" ]] || die "The release asset URL was unexpected."
@@ -174,11 +173,6 @@ else
     systemctl daemon-reload
     systemctl enable "${SERVICE}"
     XRAY="/usr/local/x-ui/bin/xray-linux-${RELEASE_ARCH}"
-fi
-
-install -d -o root -g root -m 0700 /etc/x-ui
-if [[ ! -s /etc/x-ui/ads-feed.url ]]; then
-    python3 "${HELPER}" prompt-feed --output /etc/x-ui/ads-feed.url
 fi
 
 [[ ! -L "${ASSET_DIR}" ]] || die "The managed asset path is a symbolic link."
@@ -233,6 +227,11 @@ if (( EXISTING == 0 )); then
         die "Could not set the generated Sanaei panel credentials."
     fi
     systemctl is-active --quiet "${SERVICE}" || die "The Sanaei service stopped during initialization."
+fi
+
+install -d -o root -g root -m 0700 /etc/x-ui
+if [[ ! -s /etc/x-ui/ads-feed.url ]]; then
+    python3 "${HELPER}" prompt-feed --output /etc/x-ui/ads-feed.url
 fi
 
 TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
@@ -296,9 +295,45 @@ install -o root -g root -m 0644 "${SCRIPT_DIR}/systemd/fragment-ads-feed-update.
 bash /usr/local/sbin/fragment-ads-update-feed
 
 if (( EXISTING == 0 )); then
+    panel_settings="$(/usr/local/x-ui/x-ui setting -show true 2>/dev/null)" \
+        || die "Could not read the newly initialized panel settings."
+    panel_port="$(awk -F': ' '$1 == "port" { print $2; exit }' <<<"${panel_settings}")"
+    panel_path="$(awk -F': ' '$1 == "webBasePath" { print $2; exit }' <<<"${panel_settings}")"
+    [[ "${panel_port}" =~ ^[1-9][0-9]{0,4}$ ]] \
+        && (( panel_port <= 65535 )) \
+        || die "Could not determine the panel's configured port."
+    [[ -n "${panel_path}" ]] || panel_path="/"
+    [[ "${panel_path}" == /* ]] || panel_path="/${panel_path}"
+    [[ "${panel_path}" == */ ]] || panel_path+="/"
+    panel_scheme="http"
+    if grep -Fxq 'Panel is secure with SSL' <<<"${panel_settings}"; then
+        panel_scheme="https"
+    fi
+    panel_host=""
+    for ip_service in https://api4.ipify.org https://ipv4.icanhazip.com; do
+        candidate_ip="$(curl -4 --fail --silent --max-time 5 "${ip_service}" 2>/dev/null || true)"
+        if [[ "${candidate_ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            panel_host="${candidate_ip}"
+            break
+        fi
+    done
+    if [[ -z "${panel_host}" ]]; then
+        panel_host="$(hostname -I 2>/dev/null \
+            | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}')"
+    fi
     printf 'Sanaei %s installation and ads-only routing are configured.\n' "${release_tag}"
-    printf 'Panel credentials are stored root-only in /etc/x-ui/panel-credentials.env.\n'
+    if [[ -n "${panel_host}" ]]; then
+        printf 'Panel URL: %s://%s:%s%s\n' \
+            "${panel_scheme}" "${panel_host}" "${panel_port}" "${panel_path}"
+    else
+        printf 'Panel URL: unable to detect server IP; port %s, path %s\n' \
+            "${panel_port}" "${panel_path}"
+    fi
+    printf 'Panel username: %s\n' "${XUI_USERNAME}"
+    printf 'Panel password: %s\n' "${XUI_PASSWORD}"
+    printf 'Credentials are also stored root-only in /etc/x-ui/panel-credentials.env.\n'
 else
     printf 'Ads routing was configured without reinstalling or upgrading Sanaei.\n'
+    printf 'Existing panel credentials were not changed.\n'
 fi
 printf 'Feed and parsed VLESS UUIDs are root-only; non-ad traffic remains direct.\n'

@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, which
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -541,6 +541,70 @@ class StorageAndDatabaseTests(unittest.TestCase):
                 )
             with self.assertRaisesRegex(installer.ConfigError, "digest is invalid"):
                 installer.verify_release_file(archive, None, archive.name, "invalid")
+
+    def test_installer_release_digest_jq_filter_with_fixture(self):
+        jq_bin = os.environ.get("FRAGMENT_ADS_JQ_BIN") or which("jq")
+        if not jq_bin:
+            self.skipTest("jq is required to exercise the installer's exact release filter")
+        script = (Path(__file__).resolve().parents[1] / "install.sh").read_text(
+            encoding="utf-8"
+        )
+        command_start = script.index('release_digest="$(jq')
+        command_end = script.index(' "${release_json}")"', command_start)
+        command = script[command_start:command_end]
+        filter_start = command.index("'") + 1
+        filter_end = command.index("'", filter_start)
+        jq_filter = command[filter_start:filter_end]
+        archive_name = "x-ui-linux-amd64.tar.gz"
+        expected_digest = "a" * 64
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fixture = Path(temp_dir) / "release.json"
+            fixture.write_text(
+                json.dumps(
+                    {
+                        "assets": [
+                            {
+                                "name": archive_name,
+                                "digest": f"sha256:{expected_digest}",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [jq_bin, "-er", "--arg", "name", archive_name, jq_filter, str(fixture)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), expected_digest)
+
+    def test_installer_prompt_and_success_output_order(self):
+        script = (Path(__file__).resolve().parents[1] / "install.sh").read_text(
+            encoding="utf-8"
+        )
+        panel_started = script.index(
+            'systemctl start "${SERVICE}" || die "The newly installed Sanaei service failed to start."'
+        )
+        feed_prompt = script.index('prompt-feed --output /etc/x-ui/ads-feed.url')
+        feed_sync = script.index('bash /usr/local/sbin/fragment-ads-update-feed')
+        print_username = script.index(
+            'printf \'Panel username: %s\\n\' "${XUI_USERNAME}"'
+        )
+        print_password = script.index(
+            'printf \'Panel password: %s\\n\' "${XUI_PASSWORD}"'
+        )
+
+        self.assertLess(panel_started, feed_prompt)
+        self.assertLess(feed_prompt, feed_sync)
+        self.assertLess(feed_sync, print_username)
+        self.assertLess(print_username, print_password)
+        self.assertIn("Existing panel credentials were not changed.", script)
 
     def test_existing_panel_xray_version_gate(self):
         with tempfile.TemporaryDirectory() as temp_dir:
