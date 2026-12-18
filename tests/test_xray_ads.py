@@ -907,7 +907,10 @@ class StorageAndDatabaseTests(unittest.TestCase):
             "systemd fetches the saved source URL and validates the feed",
             timer_helper,
         )
-        self.assertIn("A valid changed feed replaces the ads outbound list", timer_helper)
+        self.assertIn(
+            "A valid changed feed replaces the managed ads outbounds shown in Sanaei /panel/outbound",
+            timer_helper,
+        )
         self.assertIn(
             "An unchanged feed alone does not trigger a config update or restart",
             timer_helper,

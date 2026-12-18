@@ -30,5 +30,5 @@ if ! systemctl is-active --quiet fragment-ads-feed-update.timer; then
 fi
 printf 'Feed timer is active (systemd cron-equivalent; every three minutes).\n'
 printf 'systemd fetches the saved source URL and validates the feed.\n'
-printf 'A valid changed feed replaces the ads outbound list. An unchanged feed alone does not trigger a config update or restart; separate Xray-template changes may still apply.\n'
+printf 'A valid changed feed replaces the managed ads outbounds shown in Sanaei /panel/outbound. An unchanged feed alone does not trigger a config update or restart; separate Xray-template changes may still apply.\n'
 printf 'Disable with: systemctl disable --now fragment-ads-feed-update.timer\n'
