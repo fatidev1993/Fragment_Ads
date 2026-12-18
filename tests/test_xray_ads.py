@@ -362,6 +362,35 @@ class RoutingTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+        default_template = json.loads(
+            (Path(__file__).resolve().parents[1]
+             / "assets"
+             / "sanaei-v3.4.2-xray-template.json").read_text(encoding="utf-8")
+        )
+        default_candidate = installer.prepare_template(default_template, endpoints)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_dir = Path(temp_dir)
+            for name in (
+                "geoip.dat",
+                "geosite.dat",
+                "ads_geosite.dat",
+                "ads_geoip.dat",
+            ):
+                copyfile(data_dir / name, config_dir / name)
+            staged_xray = config_dir / xray_bin.name
+            copyfile(xray_bin, staged_xray)
+            config_path = config_dir / "config.json"
+            config_path.write_text(json.dumps(default_candidate), encoding="utf-8")
+            result = subprocess.run(
+                [str(staged_xray), "run", "-test", "-config", str(config_path)],
+                cwd=config_dir,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_policy_is_idempotent_and_preserves_non_ads_routes(self):
         first = installer.prepare_template(template_fixture(), installer.parse_feed(json.dumps(feed_doc()).encode()))
         second = installer.prepare_template(copy.deepcopy(first), installer.parse_feed(json.dumps(feed_doc()).encode()))
@@ -445,6 +474,217 @@ class RoutingTests(unittest.TestCase):
 
 
 class StorageAndDatabaseTests(unittest.TestCase):
+    def test_pinned_sanaei_default_template_integrity(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "assets"
+            / "sanaei-v3.4.2-xray-template.json"
+        )
+        raw, template = installer._read_default_template(source)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), installer.DEFAULT_TEMPLATE_SHA256)
+        self.assertEqual(template["outbounds"][0]["tag"], "direct")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tampered = Path(temp_dir) / "template.json"
+            tampered.write_bytes(raw + b"\n")
+            with self.assertRaisesRegex(installer.ConfigError, "integrity check"):
+                installer._read_default_template(tampered)
+
+    def test_missing_template_can_be_backed_up_and_bootstrapped(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            db = root / "x-ui.db"
+            backup_dir = root / "backups"
+            template_backup = root / "template.json"
+            fallback = (
+                Path(__file__).resolve().parents[1]
+                / "assets"
+                / "sanaei-v3.4.2-xray-template.json"
+            )
+            connection = sqlite3.connect(db)
+            connection.executescript(
+                """
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE inbounds (id INTEGER PRIMARY KEY, sniffing TEXT);
+                INSERT INTO settings VALUES ('webPort', '2053');
+                """
+            )
+            connection.commit()
+            connection.close()
+
+            with self.assertRaisesRegex(installer.ConfigError, "template backup could not be read"):
+                installer.backup_db(db, backup_dir, template_backup)
+            backup = installer.backup_db(db, backup_dir, template_backup, fallback)
+            self.assertTrue(backup.is_file())
+            self.assertEqual(
+                json.loads(template_backup.read_text(encoding="utf-8")),
+                json.loads(fallback.read_text(encoding="utf-8")),
+            )
+
+            candidate_path = root / "candidate.json"
+            endpoints = installer.parse_feed(
+                json.dumps([legacy_config(index) for index in range(1, 6)]).encode()
+            )
+            candidate = installer.prepare_template(
+                json.loads(fallback.read_text(encoding="utf-8")), endpoints
+            )
+            candidate_path.write_text(json.dumps(candidate), encoding="utf-8")
+            self.assertTrue(installer.template_changed(db, candidate_path, fallback))
+            self.assertGreater(
+                installer.apply_template(
+                    db, candidate_path, fallback, insert_if_missing=True
+                ),
+                0,
+            )
+
+            connection = sqlite3.connect(db)
+            stored = connection.execute(
+                "SELECT value FROM settings WHERE key='xrayTemplateConfig'"
+            ).fetchone()
+            other_setting = connection.execute(
+                "SELECT value FROM settings WHERE key='webPort'"
+            ).fetchone()
+            connection.close()
+            self.assertEqual(json.loads(stored[0]), candidate)
+            self.assertEqual(other_setting[0], "2053")
+
+    def test_missing_template_apply_rolls_back_on_invalid_inbound(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            db = root / "x-ui.db"
+            fallback = (
+                Path(__file__).resolve().parents[1]
+                / "assets"
+                / "sanaei-v3.4.2-xray-template.json"
+            )
+            connection = sqlite3.connect(db)
+            connection.executescript(
+                """
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE inbounds (id INTEGER PRIMARY KEY, sniffing TEXT);
+                INSERT INTO settings VALUES ('webPort', '2053');
+                INSERT INTO inbounds (sniffing) VALUES ('not-json');
+                """
+            )
+            connection.commit()
+            connection.close()
+            candidate = installer.prepare_template(
+                json.loads(fallback.read_text(encoding="utf-8")),
+                installer.parse_feed(
+                    json.dumps([legacy_config(index) for index in range(1, 6)]).encode()
+                ),
+            )
+            candidate_path = root / "candidate.json"
+            candidate_path.write_text(json.dumps(candidate), encoding="utf-8")
+
+            with self.assertRaisesRegex(installer.ConfigError, "invalid sniffing JSON"):
+                installer.apply_template(
+                    db, candidate_path, fallback, insert_if_missing=True
+                )
+            connection = sqlite3.connect(db)
+            rows = connection.execute(
+                "SELECT value FROM settings WHERE key='xrayTemplateConfig'"
+            ).fetchall()
+            other_setting = connection.execute(
+                "SELECT value FROM settings WHERE key='webPort'"
+            ).fetchone()
+            connection.close()
+            self.assertEqual(rows, [])
+            self.assertEqual(other_setting[0], "2053")
+
+    def test_bootstrap_refuses_to_overwrite_a_template_added_concurrently(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            db = root / "x-ui.db"
+            fallback = (
+                Path(__file__).resolve().parents[1]
+                / "assets"
+                / "sanaei-v3.4.2-xray-template.json"
+            )
+            connection = sqlite3.connect(db)
+            connection.executescript(
+                """
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE inbounds (id INTEGER PRIMARY KEY, sniffing TEXT);
+                INSERT INTO settings VALUES ('xrayTemplateConfig', '{"custom":true}');
+                """
+            )
+            connection.commit()
+            connection.close()
+            candidate_path = root / "candidate.json"
+            candidate_path.write_text(
+                json.dumps(
+                    installer.prepare_template(
+                        json.loads(fallback.read_text(encoding="utf-8")),
+                        installer.parse_feed(
+                            json.dumps(
+                                [legacy_config(index) for index in range(1, 6)]
+                            ).encode()
+                        ),
+                    )
+                ),
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(installer.ConfigError, "appeared during bootstrap"):
+                installer.apply_template(
+                    db, candidate_path, fallback, insert_if_missing=True
+                )
+            connection = sqlite3.connect(db)
+            stored = connection.execute(
+                "SELECT value FROM settings WHERE key='xrayTemplateConfig'"
+            ).fetchone()[0]
+            connection.close()
+            self.assertEqual(stored, '{"custom":true}')
+
+    def test_partial_install_detection_requires_generated_root_only_marker(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            panel = root / "panel"
+            (panel / "bin").mkdir(parents=True)
+            (panel / "x-ui").write_bytes(b"fixture")
+            (panel / "x-ui.sh").write_bytes(b"fixture")
+            xray = panel / "bin" / "xray"
+            xray.write_bytes(b"fixture")
+            db = root / "x-ui.db"
+            connection = sqlite3.connect(db)
+            connection.executescript(
+                """
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE inbounds (id INTEGER PRIMARY KEY, sniffing TEXT);
+                """
+            )
+            connection.commit()
+            connection.close()
+            unit = root / "x-ui.service"
+            unit.write_text(f"[Service]\nExecStart={panel / 'x-ui'}\n", encoding="utf-8")
+            credentials = root / "panel-credentials.env"
+            credentials.write_text(
+                "XUI_USERNAME=0123456789\nXUI_PASSWORD=" + "a" * 32 + "\n",
+                encoding="ascii",
+            )
+            fallback = (
+                Path(__file__).resolve().parents[1]
+                / "assets"
+                / "sanaei-v3.4.2-xray-template.json"
+            )
+
+            with (
+                mock.patch.object(installer, "check_xray_compatibility"),
+                mock.patch.object(installer, "_validate_generated_credentials"),
+            ):
+                self.assertTrue(
+                    installer.inspect_existing(
+                        panel,
+                        db,
+                        unit,
+                        xray,
+                        allow_missing_template=True,
+                        credentials_path=credentials,
+                        template_fallback=fallback,
+                    )
+                )
+
     def test_feed_url_is_private_and_never_echoed(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "url"
@@ -605,6 +845,20 @@ class StorageAndDatabaseTests(unittest.TestCase):
         self.assertLess(feed_sync, print_username)
         self.assertLess(print_username, print_password)
         self.assertIn("Existing panel credentials were not changed.", script)
+
+    def test_installer_resumes_missing_default_template_without_reinstalling(self):
+        root = Path(__file__).resolve().parents[1]
+        script = (root / "install.sh").read_text(encoding="utf-8")
+        update_script = (root / "scripts" / "update-feed.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("--allow-missing-template --credentials /etc/x-ui/panel-credentials.env", script)
+        self.assertIn("RESUME_PARTIAL=1", script)
+        self.assertIn("xrayTemplateConfig-resume-", script)
+        self.assertIn("--bootstrap-default-template", script)
+        self.assertIn("BOOTSTRAP_TEMPLATE=1", update_script)
+        self.assertIn("--template-fallback", update_script)
+        self.assertIn("--insert-if-missing", update_script)
 
     def test_existing_panel_xray_version_gate(self):
         with tempfile.TemporaryDirectory() as temp_dir:

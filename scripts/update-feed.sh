@@ -29,6 +29,27 @@ SUCCESS=0
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+BOOTSTRAP_TEMPLATE=0
+if [[ "${1:-}" == "--bootstrap-default-template" && "$#" -eq 1 ]]; then
+    BOOTSTRAP_TEMPLATE=1
+elif [[ "$#" -ne 0 ]]; then
+    die "Unsupported option."
+fi
+TEMPLATE_FALLBACK="/usr/local/lib/fragment-ads/sanaei-v3.4.2-xray-template.json"
+TEMPLATE_ARGS=()
+INSPECT_ARGS=()
+INSERT_ARGS=()
+if (( BOOTSTRAP_TEMPLATE == 1 )); then
+    [[ -f "${TEMPLATE_FALLBACK}" && ! -L "${TEMPLATE_FALLBACK}" ]] \
+        || die "The verified Sanaei default template is missing."
+    TEMPLATE_ARGS=(--template-fallback "${TEMPLATE_FALLBACK}")
+    INSPECT_ARGS=(
+        --allow-missing-template
+        --credentials /etc/x-ui/panel-credentials.env
+        --template-fallback "${TEMPLATE_FALLBACK}"
+    )
+fi
+
 restore_feed() {
     local stage
     stage="$(mktemp "${ASSET_DIR}/.feed-restore.XXXXXX")"
@@ -95,8 +116,12 @@ flock -n 9 || die "Another feed update is already running."
 unit_file="$(systemctl show -p FragmentPath --value "${SERVICE}" 2>/dev/null || true)"
 [[ -n "${unit_file}" && -f "${unit_file}" && ! -L "${unit_file}" ]] \
     || die "The Sanaei service unit could not be verified."
-python3 "${HELPER}" inspect-existing \
-    --root /usr/local/x-ui --db "${DB}" --unit "${unit_file}" --xray "${XRAY}"
+inspect_result="$(python3 "${HELPER}" inspect-existing \
+    --root /usr/local/x-ui --db "${DB}" --unit "${unit_file}" --xray "${XRAY}" \
+    "${INSPECT_ARGS[@]}")"
+if [[ "${inspect_result}" == "Resumable partial Fragment Ads installation detected." ]]; then
+    INSERT_ARGS=(--insert-if-missing)
+fi
 TMP_DIR="$(mktemp -d /etc/x-ui/.feed-update.XXXXXX)"
 install -d -o root -g root -m 0700 /etc/x-ui/backups
 [[ -x "$(command -v systemctl || true)" ]] || die "systemctl is required."
@@ -107,7 +132,8 @@ fi
 python3 "${HELPER}" prepare \
     --db "${DB}" --url-file "${URL_FILE}" \
     --output "${TMP_DIR}/candidate.json" \
-    --feed-output "${TMP_DIR}/feed.json"
+    --feed-output "${TMP_DIR}/feed.json" \
+    "${TEMPLATE_ARGS[@]}"
 if ! XRAY_LOCATION_ASSET="${ASSET_DIR}" "${XRAY}" run -test \
     -c "${TMP_DIR}/candidate.json" >"${TMP_DIR}/xray-test.log" 2>&1; then
     die "Xray rejected the candidate configuration; the current feed and database are unchanged."
@@ -118,7 +144,8 @@ if [[ -s "${FEED_FILE}" ]] && cmp -s -- "${TMP_DIR}/feed.json" "${FEED_FILE}"; t
     payload_changed=0
 fi
 template_changed="$(python3 "${HELPER}" template-changed \
-    --db "${DB}" --candidate "${TMP_DIR}/candidate.json")"
+    --db "${DB}" --candidate "${TMP_DIR}/candidate.json" \
+    "${TEMPLATE_ARGS[@]}")"
 [[ "${template_changed}" == changed || "${template_changed}" == unchanged ]] \
     || die "Could not compare the candidate Xray template."
 if (( payload_changed == 0 )) && [[ "${template_changed}" == unchanged ]]; then
@@ -132,7 +159,8 @@ BACKUP_DIR="/etc/x-ui/backups/feed-${stamp}-$$"
 install -d -o root -g root -m 0700 "${BACKUP_DIR}"
 BACKUP_DB="$(python3 "${HELPER}" backup-db --db "${DB}" \
     --backup-dir "${BACKUP_DIR}" \
-    --template-output "${BACKUP_DIR}/xrayTemplateConfig.json")"
+    --template-output "${BACKUP_DIR}/xrayTemplateConfig.json" \
+    "${TEMPLATE_ARGS[@]}")"
 [[ -s "${BACKUP_DB}" && -s "${BACKUP_DIR}/xrayTemplateConfig.json" ]] \
     || die "Could not create the required database and template backup."
 BACKUP_FEED="${BACKUP_DIR}/feed.json"
@@ -150,7 +178,8 @@ fi
 
 if [[ "${template_changed}" == changed ]]; then
     DB_APPLIED=1
-    python3 "${HELPER}" apply --db "${DB}" --candidate "${TMP_DIR}/candidate.json"
+    python3 "${HELPER}" apply --db "${DB}" --candidate "${TMP_DIR}/candidate.json" \
+        "${TEMPLATE_ARGS[@]}" "${INSERT_ARGS[@]}"
 fi
 stage_feed="$(mktemp "${ASSET_DIR}/.feed-install.XXXXXX")"
 install -o root -g root -m 0600 "${TMP_DIR}/feed.json" "${stage_feed}"

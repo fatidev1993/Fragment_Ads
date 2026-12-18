@@ -30,6 +30,7 @@ from typing import Any
 
 FEED_LIMIT = 1024 * 1024
 GEO_LIMIT = 128 * 1024 * 1024
+DEFAULT_TEMPLATE_SHA256 = "636d8e29370a8a9452aaa3032909e2654e8afc02692950b4e44782ef94abce07"
 GEOSITE_URL = (
     "https://raw.githubusercontent.com/Chocolate4U/Iran-v2ray-rules/release/geosite.dat"
 )
@@ -105,6 +106,26 @@ def _private_write(path: Path, data: bytes, mode: int = 0o600) -> None:
         except FileNotFoundError:
             pass
         raise
+
+
+def _read_default_template(path: Path) -> tuple[bytes, Any]:
+    if path.is_symlink() or not path.is_file():
+        _fail("The bundled Sanaei default template is missing or unsafe.")
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        _fail("The bundled Sanaei default template could not be read.")
+    if len(raw) > 256 * 1024 or not hmac.compare_digest(
+        hashlib.sha256(raw).hexdigest(), DEFAULT_TEMPLATE_SHA256
+    ):
+        _fail("The bundled Sanaei default template failed its integrity check.")
+    try:
+        template = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        _fail("The bundled Sanaei default template is invalid.")
+    if not isinstance(template, dict):
+        _fail("The bundled Sanaei default template is invalid.")
+    return raw, template
 
 
 def validate_feed_url(value: str) -> str:
@@ -737,7 +758,9 @@ def prepare_template(template: Any, endpoints: list[dict[str, Any]]) -> dict[str
     return result
 
 
-def _load_template(db_path: Path) -> tuple[sqlite3.Connection, Any]:
+def _load_template(
+    db_path: Path, template_fallback: Path | None = None
+) -> tuple[sqlite3.Connection, Any]:
     if db_path.is_symlink() or not db_path.is_file():
         _fail("The Sanaei database is missing or is not a regular file.")
     connection = sqlite3.connect(db_path, timeout=20)
@@ -756,7 +779,10 @@ def _load_template(db_path: Path) -> tuple[sqlite3.Connection, Any]:
             "SELECT value FROM settings WHERE key='xrayTemplateConfig'"
         ).fetchone()
         if not row:
-            _fail("The Sanaei database has no Xray template.")
+            if template_fallback is None:
+                _fail("The Sanaei database has no Xray template.")
+            _, template = _read_default_template(template_fallback)
+            return connection, template
         try:
             template = json.loads(row[0])
         except (TypeError, json.JSONDecodeError):
@@ -768,20 +794,29 @@ def _load_template(db_path: Path) -> tuple[sqlite3.Connection, Any]:
 
 
 def prepare_from_url_file(
-    db_path: Path, url_file: Path, output: Path, feed_output: Path
+    db_path: Path,
+    url_file: Path,
+    output: Path,
+    feed_output: Path,
+    template_fallback: Path | None = None,
 ) -> None:
     url = read_feed_url(url_file)
     feed = _read_url(url, FEED_LIMIT)
     _private_write(feed_output, feed)
     feed = feed_output.read_bytes()
     endpoints = parse_feed(feed)
-    connection, template = _load_template(db_path)
+    connection, template = _load_template(db_path, template_fallback)
     connection.close()
     candidate = prepare_template(template, endpoints)
     _private_write(output, (json.dumps(candidate, separators=(",", ":"), ensure_ascii=False) + "\n").encode())
 
 
-def apply_template(db_path: Path, candidate_path: Path) -> int:
+def apply_template(
+    db_path: Path,
+    candidate_path: Path,
+    template_fallback: Path | None = None,
+    insert_if_missing: bool = False,
+) -> int:
     try:
         candidate = json.loads(candidate_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -792,14 +827,32 @@ def apply_template(db_path: Path, candidate_path: Path) -> int:
         or not isinstance(candidate.get("routing"), dict)
     ):
         _fail("The candidate Xray template is malformed.")
-    connection, _ = _load_template(db_path)
+    connection, _ = _load_template(db_path, template_fallback)
     try:
         connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "UPDATE settings SET value=? WHERE key='xrayTemplateConfig'",
-            (json.dumps(candidate, separators=(",", ":"), ensure_ascii=False),),
+        stored_template = json.dumps(
+            candidate, separators=(",", ":"), ensure_ascii=False
         )
-        if connection.total_changes == 0:
+        current = connection.execute(
+            "SELECT 1 FROM settings WHERE key='xrayTemplateConfig'"
+        ).fetchone()
+        if current and insert_if_missing:
+            _fail("An Xray template appeared during bootstrap; refusing to overwrite it.")
+        if current:
+            result = connection.execute(
+                "UPDATE settings SET value=? WHERE key='xrayTemplateConfig'",
+                (stored_template,),
+            )
+        elif insert_if_missing and template_fallback is not None:
+            result = connection.execute(
+                "INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)",
+                (stored_template,),
+            )
+        elif insert_if_missing:
+            _fail("The Xray template bootstrap source is missing.")
+        else:
+            _fail("The Xray template disappeared before the update.")
+        if result.rowcount != 1:
             _fail("The Xray template was not updated.")
         columns = {row[1] for row in connection.execute("PRAGMA table_info(inbounds)")}
         if "sniffing" in columns:
@@ -827,17 +880,24 @@ def apply_template(db_path: Path, candidate_path: Path) -> int:
         connection.close()
 
 
-def template_changed(db_path: Path, candidate_path: Path) -> bool:
+def template_changed(
+    db_path: Path, candidate_path: Path, template_fallback: Path | None = None
+) -> bool:
     try:
         candidate = json.loads(candidate_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         _fail("The candidate Xray template is unreadable or invalid.")
-    connection, current = _load_template(db_path)
+    connection, current = _load_template(db_path, template_fallback)
     connection.close()
     return current != candidate
 
 
-def backup_db(db_path: Path, backup_dir: Path, template_output: Path) -> Path:
+def backup_db(
+    db_path: Path,
+    backup_dir: Path,
+    template_output: Path,
+    template_fallback: Path | None = None,
+) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(backup_dir, 0o700)
     if db_path.is_symlink() or not db_path.is_file():
@@ -850,11 +910,15 @@ def backup_db(db_path: Path, backup_dir: Path, template_output: Path) -> Path:
         row = target.execute(
             "SELECT value FROM settings WHERE key='xrayTemplateConfig'"
         ).fetchone()
-        if not row:
-            _fail("The Sanaei template backup could not be read.")
         target.commit()
         os.chmod(backup, 0o600)
-        _private_write(template_output, row[0].encode("utf-8"))
+        if row:
+            template_bytes = row[0].encode("utf-8")
+        elif template_fallback is not None:
+            template_bytes, _ = _read_default_template(template_fallback)
+        else:
+            _fail("The Sanaei template backup could not be read.")
+        _private_write(template_output, template_bytes)
     except Exception:
         try:
             backup.unlink()
@@ -1151,7 +1215,33 @@ def check_xray_compatibility(xray: Path) -> None:
         )
 
 
-def inspect_existing(root: Path, db: Path, unit: Path, xray: Path) -> None:
+def _validate_generated_credentials(path: Path) -> None:
+    if path.is_symlink() or not path.is_file():
+        _fail("The incomplete installation marker is missing or unsafe.")
+    try:
+        info = path.stat()
+        raw = path.read_bytes()
+    except OSError:
+        _fail("The incomplete installation marker could not be read.")
+    if os.name == "posix" and (
+        info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+    ):
+        _fail("The incomplete installation marker is not protected.")
+    if not re.fullmatch(
+        rb"XUI_USERNAME=[a-f0-9]{10}\nXUI_PASSWORD=[A-Za-z0-9_-]{32}\n", raw
+    ):
+        _fail("The incomplete installation marker is invalid.")
+
+
+def inspect_existing(
+    root: Path,
+    db: Path,
+    unit: Path,
+    xray: Path,
+    allow_missing_template: bool = False,
+    credentials_path: Path | None = None,
+    template_fallback: Path | None = None,
+) -> bool:
     required = (root / "x-ui", root / "x-ui.sh", root / "bin")
     if root.is_symlink() or not all(path.exists() and not path.is_symlink() for path in required):
         _fail("The existing panel installation is incomplete or unsafe.")
@@ -1176,8 +1266,23 @@ def inspect_existing(root: Path, db: Path, unit: Path, xray: Path) -> None:
         for line in unit_data.splitlines()
     ):
         _fail("The service unit does not execute the expected Sanaei binary.")
-    connection, template = _load_template(db)
+    connection, template = _load_template(
+        db, template_fallback if allow_missing_template else None
+    )
+    template_row = connection.execute(
+        "SELECT 1 FROM settings WHERE key='xrayTemplateConfig'"
+    ).fetchone()
     connection.close()
+    if not template_row:
+        if (
+            not allow_missing_template
+            or credentials_path is None
+            or template_fallback is None
+        ):
+            _fail("The existing Sanaei database has no Xray template.")
+        _validate_generated_credentials(credentials_path)
+        _read_default_template(template_fallback)
+        return True
     if not isinstance(template, dict):
         _fail("The existing Sanaei Xray template is invalid.")
     if not any(
@@ -1185,6 +1290,7 @@ def inspect_existing(root: Path, db: Path, unit: Path, xray: Path) -> None:
         for item in template.get("outbounds", [])
     ):
         _fail("The existing Sanaei Xray template is not compatible.")
+    return False
 
 
 def main() -> int:
@@ -1197,13 +1303,17 @@ def main() -> int:
     prepare.add_argument("--url-file", type=Path, required=True)
     prepare.add_argument("--output", type=Path, required=True)
     prepare.add_argument("--feed-output", type=Path, required=True)
+    prepare.add_argument("--template-fallback", type=Path)
     apply = subparsers.add_parser("apply")
     apply.add_argument("--db", type=Path, required=True)
     apply.add_argument("--candidate", type=Path, required=True)
+    apply.add_argument("--template-fallback", type=Path)
+    apply.add_argument("--insert-if-missing", action="store_true")
     backup = subparsers.add_parser("backup-db")
     backup.add_argument("--db", type=Path, required=True)
     backup.add_argument("--backup-dir", type=Path, required=True)
     backup.add_argument("--template-output", type=Path, required=True)
+    backup.add_argument("--template-fallback", type=Path)
     geo = subparsers.add_parser("refresh-geodata")
     geo.add_argument("--output-dir", type=Path, required=True)
     inspect = subparsers.add_parser("inspect-existing")
@@ -1211,9 +1321,13 @@ def main() -> int:
     inspect.add_argument("--db", type=Path, required=True)
     inspect.add_argument("--unit", type=Path, required=True)
     inspect.add_argument("--xray", type=Path, required=True)
+    inspect.add_argument("--allow-missing-template", action="store_true")
+    inspect.add_argument("--credentials", type=Path)
+    inspect.add_argument("--template-fallback", type=Path)
     compare = subparsers.add_parser("template-changed")
     compare.add_argument("--db", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
+    compare.add_argument("--template-fallback", type=Path)
     verify = subparsers.add_parser("verify-release")
     verify.add_argument("--file", type=Path, required=True)
     checksum_source = verify.add_mutually_exclusive_group(required=True)
@@ -1226,33 +1340,65 @@ def main() -> int:
     extract.add_argument("--arch", required=True)
     credentials = subparsers.add_parser("panel-credentials")
     credentials.add_argument("--output", type=Path, required=True)
+    default_template = subparsers.add_parser("verify-default-template")
+    default_template.add_argument("--file", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.command == "prompt-feed":
             prompt_feed(args.output)
         elif args.command == "prepare":
             prepare_from_url_file(
-                args.db, args.url_file, args.output, args.feed_output
+                args.db,
+                args.url_file,
+                args.output,
+                args.feed_output,
+                args.template_fallback,
             )
         elif args.command == "apply":
-            print(f"Updated {apply_template(args.db, args.candidate)} database rows.")
+            print(
+                f"Updated {apply_template(args.db, args.candidate, args.template_fallback, args.insert_if_missing)} database rows."
+            )
         elif args.command == "backup-db":
-            backup = backup_db(args.db, args.backup_dir, args.template_output)
+            backup = backup_db(
+                args.db,
+                args.backup_dir,
+                args.template_output,
+                args.template_fallback,
+            )
             print(backup)
         elif args.command == "refresh-geodata":
             refresh_geodata(args.output_dir)
             print("Verified Chocolate4U geodata is ready.")
         elif args.command == "template-changed":
-            print("changed" if template_changed(args.db, args.candidate) else "unchanged")
+            print(
+                "changed"
+                if template_changed(args.db, args.candidate, args.template_fallback)
+                else "unchanged"
+            )
         elif args.command == "verify-release":
             verify_release_file(args.file, args.checksum, args.name, args.sha256)
         elif args.command == "extract-release":
             extract_release(args.archive, args.destination, args.arch)
         elif args.command == "panel-credentials":
             generate_panel_credentials(args.output)
+        elif args.command == "verify-default-template":
+            _read_default_template(args.file)
+            print("Verified pinned Sanaei default template.")
         else:
-            inspect_existing(args.root, args.db, args.unit, args.xray)
-            print("Compatible Sanaei installation detected.")
+            partial = inspect_existing(
+                args.root,
+                args.db,
+                args.unit,
+                args.xray,
+                args.allow_missing_template,
+                args.credentials,
+                args.template_fallback,
+            )
+            print(
+                "Resumable partial Fragment Ads installation detected."
+                if partial
+                else "Compatible Sanaei installation detected."
+            )
     except ConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

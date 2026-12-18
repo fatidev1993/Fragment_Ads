@@ -8,10 +8,12 @@ SERVICE="x-ui"
 SANAEI_RELEASE="v3.4.2"
 DB="/etc/x-ui/x-ui.db"
 ASSET_DIR="/opt/xui-egress"
+DEFAULT_TEMPLATE="${SCRIPT_DIR}/assets/sanaei-v3.4.2-xray-template.json"
 DROPIN="/etc/systemd/system/x-ui.service.d/20-egress-assets.conf"
 TMP_DIR=""
 STAGE_DIR=""
 EXISTING=0
+RESUME_PARTIAL=0
 SERVICE_WAS_ACTIVE=0
 GEO_UPDATED=0
 SERVICE_STOPPED=0
@@ -23,6 +25,10 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 ensure_private_db() {
     [[ -f "${DB}" && ! -L "${DB}" ]] || die "The Sanaei database is missing or unsafe."
     local owner mode backup_dir backup_path backup_db_path
+    local -a template_args=()
+    if (( RESUME_PARTIAL == 1 || EXISTING == 0 )); then
+        template_args=(--template-fallback "${DEFAULT_TEMPLATE}")
+    fi
     owner="$(stat -c '%u' "${DB}")"
     mode="$(stat -c '%a' "${DB}")"
     if [[ "${owner}" != 0 || "${mode}" != 600 ]]; then
@@ -30,7 +36,8 @@ ensure_private_db() {
         install -d -o root -g root -m 0700 "${backup_dir}"
         backup_path="${backup_dir}/x-ui-permissions-$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
         backup_db_path="$(python3 "${HELPER}" backup-db --db "${DB}" \
-            --backup-dir "${backup_dir}" --template-output "${backup_path}")"
+            --backup-dir "${backup_dir}" --template-output "${backup_path}" \
+            "${template_args[@]}")"
         [[ -s "${backup_db_path}" && -s "${backup_path}" ]] \
             || die "Could not back up the Sanaei database before securing its permissions."
         chown root:root "${DB}"
@@ -118,15 +125,27 @@ if (( EXISTING == 1 )); then
         || die "Python 3.10 or newer is required."
     [[ -d /etc/x-ui && ! -L /etc/x-ui && -d /usr/local/x-ui ]] \
         || die "An incomplete existing installation was found; refusing to overwrite it."
+    [[ -f "${DEFAULT_TEMPLATE}" && ! -L "${DEFAULT_TEMPLATE}" ]] \
+        || die "The bundled Sanaei default template is missing."
     unit_file="$(systemctl show -p FragmentPath --value "${SERVICE}" 2>/dev/null || true)"
     [[ -n "${unit_file}" && -f "${unit_file}" ]] \
         || die "The existing x-ui service unit could not be verified."
     XRAY="/usr/local/x-ui/bin/xray-linux-${RELEASE_ARCH}"
-    python3 "${HELPER}" inspect-existing \
-        --root /usr/local/x-ui --db "${DB}" --unit "${unit_file}" --xray "${XRAY}"
+    inspect_result="$(python3 "${HELPER}" inspect-existing \
+        --root /usr/local/x-ui --db "${DB}" --unit "${unit_file}" --xray "${XRAY}" \
+        --allow-missing-template --credentials /etc/x-ui/panel-credentials.env \
+        --template-fallback "${DEFAULT_TEMPLATE}")" \
+        || die "The existing Sanaei installation is incompatible or unsafe."
+    if [[ "${inspect_result}" == "Resumable partial Fragment Ads installation detected." ]]; then
+        RESUME_PARTIAL=1
+    fi
     ensure_private_db
     if systemctl is-active --quiet "${SERVICE}"; then SERVICE_WAS_ACTIVE=1; fi
-    printf 'Compatible Sanaei installation detected; panel installation and upgrade are skipped.\n'
+    if (( RESUME_PARTIAL == 1 )); then
+        printf 'Partial Fragment Ads installation detected; resuming without reinstalling Sanaei.\n'
+    else
+        printf 'Compatible Sanaei installation detected; panel installation and upgrade are skipped.\n'
+    fi
 else
     command -v apt-get >/dev/null || die "apt-get is required."
     export DEBIAN_FRONTEND=noninteractive
@@ -134,6 +153,7 @@ else
     apt-get install -y --no-install-recommends ca-certificates curl jq python3 tar
     python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' \
         || die "Python 3.10 or newer is required."
+    python3 "${HELPER}" verify-default-template --file "${DEFAULT_TEMPLATE}"
     TMP_DIR="$(mktemp -d)"
     STAGE_DIR="$(mktemp -d /usr/local/.xui-stage.XXXXXX)"
     release_json="${TMP_DIR}/release.json"
@@ -222,7 +242,8 @@ if (( EXISTING == 0 )); then
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     initial_template_backup="/etc/x-ui/backups/xrayTemplateConfig-initial-${stamp}.json"
     initial_db_backup="$(python3 "${HELPER}" backup-db --db "${DB}" \
-        --backup-dir /etc/x-ui/backups --template-output "${initial_template_backup}")"
+        --backup-dir /etc/x-ui/backups --template-output "${initial_template_backup}" \
+        --template-fallback "${DEFAULT_TEMPLATE}")"
     [[ -s "${initial_db_backup}" && -s "${initial_template_backup}" ]] \
         || die "Could not back up the initial Sanaei database before changing panel credentials."
     # Generated credentials contain only shell-safe random characters.
@@ -233,6 +254,23 @@ if (( EXISTING == 0 )); then
         die "Could not set the generated Sanaei panel credentials."
     fi
     systemctl is-active --quiet "${SERVICE}" || die "The Sanaei service stopped during initialization."
+fi
+
+if (( RESUME_PARTIAL == 1 )); then
+    install -d -o root -g root -m 0700 /etc/x-ui/backups
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    initial_template_backup="/etc/x-ui/backups/xrayTemplateConfig-resume-${stamp}.json"
+    initial_db_backup="$(python3 "${HELPER}" backup-db --db "${DB}" \
+        --backup-dir /etc/x-ui/backups --template-output "${initial_template_backup}" \
+        --template-fallback "${DEFAULT_TEMPLATE}")"
+    [[ -s "${initial_db_backup}" && -s "${initial_template_backup}" ]] \
+        || die "Could not back up the partial Sanaei database before resuming setup."
+    # shellcheck disable=SC1091
+    source /etc/x-ui/panel-credentials.env
+    if ! /usr/local/x-ui/x-ui setting -username "${XUI_USERNAME}" \
+        -password "${XUI_PASSWORD}" >/dev/null 2>&1; then
+        die "Could not restore the generated Sanaei panel credentials."
+    fi
 fi
 
 install -d -o root -g root -m 0700 /etc/x-ui
@@ -287,6 +325,8 @@ fi
 install -d -o root -g root -m 0755 /usr/local/lib/fragment-ads
 install -d -o root -g root -m 0755 /usr/local/lib/fragment-ads/systemd
 install -o root -g root -m 0644 "${HELPER}" /usr/local/lib/fragment-ads/xray_ads.py
+install -o root -g root -m 0644 "${DEFAULT_TEMPLATE}" \
+    /usr/local/lib/fragment-ads/sanaei-v3.4.2-xray-template.json
 install -o root -g root -m 0755 "${SCRIPT_DIR}/scripts/update-feed.sh" \
     /usr/local/sbin/fragment-ads-update-feed
 install -o root -g root -m 0755 "${SCRIPT_DIR}/scripts/update-geodata.sh" \
@@ -298,9 +338,13 @@ install -o root -g root -m 0644 "${SCRIPT_DIR}/systemd/fragment-ads-feed-update.
 install -o root -g root -m 0644 "${SCRIPT_DIR}/systemd/fragment-ads-feed-update.timer" \
     /usr/local/lib/fragment-ads/systemd/fragment-ads-feed-update.timer
 
-bash /usr/local/sbin/fragment-ads-update-feed
+if (( EXISTING == 0 || RESUME_PARTIAL == 1 )); then
+    bash /usr/local/sbin/fragment-ads-update-feed --bootstrap-default-template
+else
+    bash /usr/local/sbin/fragment-ads-update-feed
+fi
 
-if (( EXISTING == 0 )); then
+if (( EXISTING == 0 || RESUME_PARTIAL == 1 )); then
     panel_settings="$(/usr/local/x-ui/x-ui setting -show true 2>/dev/null)" \
         || die "Could not read the newly initialized panel settings."
     panel_port="$(awk -F': ' '$1 == "port" { print $2; exit }' <<<"${panel_settings}")"
@@ -327,7 +371,7 @@ if (( EXISTING == 0 )); then
         panel_host="$(hostname -I 2>/dev/null \
             | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}')"
     fi
-    printf 'Sanaei %s installation and ads-only routing are configured.\n' "${release_tag}"
+    printf 'Sanaei %s setup and ads-only routing are configured.\n' "${SANAEI_RELEASE}"
     if [[ -n "${panel_host}" ]]; then
         printf 'Panel URL: %s://%s:%s%s\n' \
             "${panel_scheme}" "${panel_host}" "${panel_port}" "${panel_path}"
