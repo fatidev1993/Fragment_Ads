@@ -43,9 +43,11 @@ Feed باید JSON معتبر UTF-8 و شامل دقیقاً پنج endpoint ب�
 
 Geodata تبلیغات و social از Chocolate4U گرفته می‌شود. نصب‌گر دسته‌های upstream شامل `CATEGORY-ADS-ALL`، `CATEGORY-SOCIAL-MEDIA-!CN`، `CATEGORY-SOCIAL-MEDIA-CN`، `CATEGORY-SOCIAL-MEDIA-IR` و `TELEGRAM` را در geosite و `TELEGRAM` را در geoip بررسی می‌کند؛ بررسی نام دسته‌ها نسبت به بزرگی/کوچکی حروف حساس نیست. چون Xray `!` را در نام دستهٔ ext نمی‌پذیرد، پس از بررسی checksum، نام `CATEGORY-SOCIAL-MEDIA-!CN` در نسخهٔ محلی geosite به `CATEGORY-SOCIAL-MEDIA-NON-CN` تبدیل می‌شود؛ رکوردها و دامنه‌های آن تغییر نمی‌کنند. SHA-256 sidecar upstream پیش از این تبدیل بررسی می‌شود؛ checksum ناموجود/نامعتبر یا دستهٔ مفقود باعث توقف می‌شود. فایل‌های پایهٔ geoip/geosite Sanaei نیز برای محافظ‌های داخلی در کنار فایل‌های Chocolate4U باقی می‌مانند.
 
-## به‌روزرسانی دستی
+## همگام‌سازی و زمان‌بندی feed
 
-هیچ feed، geodata یا panel update خودکاری فعال نیست. برای همگام‌سازی دستی feed ذخیره‌شده:
+نصب‌کننده پس از دریافت، اعتبارسنجی و همگام‌سازی موفق feed، timer سیستم را به‌طور پیش‌فرض فعال می‌کند تا feed هر ۳ دقیقه بررسی شود. اگر fetch یا اعتبارسنجی اولیه ناموفق باشد، timer فعال نمی‌شود؛ timer قبلی نیز پیش از بررسی متوقف و غیرفعال می‌شود. به‌روزرسانی خودکار فقط feed و template را بررسی می‌کند؛ geodata یا Sanaei را به‌روز نمی‌کند.
+
+برای اجرای فوری همگام‌سازی دستی feed ذخیره‌شده:
 
 ```bash
 sudo fragment-ads-update-feed
@@ -68,24 +70,40 @@ sudo systemctl status x-ui
 sudo ls -l /etc/x-ui/backups
 ```
 
-## زمان‌بندی اختیاری
+timer را هر زمان می‌توان غیرفعال کرد:
 
-نصب‌کننده timer را فعال نمی‌کند. اگر بعداً خواستید feed هر پنج دقیقه به‌طور خودکار بررسی شود، پس از نصب:
+```bash
+sudo systemctl disable --now fragment-ads-feed-update.timer
+```
+
+برای تنظیم فاصلهٔ دلخواه، مثلاً ۱۰ دقیقه، override سیستم‌دی را ویرایش کنید:
+
+```bash
+sudo systemctl edit fragment-ads-feed-update.timer
+```
+
+در ویرایشگر، این بخش را اضافه کنید:
+
+```ini
+[Timer]
+OnBootSec=
+OnBootSec=10min
+OnUnitActiveSec=
+OnUnitActiveSec=10min
+```
+
+بعد از ذخیره:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart fragment-ads-feed-update.timer
+```
+
+برای فعال‌کردن دوبارهٔ timer غیرفعال‌شده با فاصلهٔ پیش‌فرض، اجرا کنید:
 
 ```bash
 sudo fragment-ads-enable-feed-timer
 ```
-
-این کار systemd timer را صریحاً فعال می‌کند. برای توقف و حذف timer:
-
-```bash
-sudo systemctl disable --now fragment-ads-feed-update.timer
-sudo rm -f /etc/systemd/system/fragment-ads-feed-update.timer
-sudo rm -f /etc/systemd/system/fragment-ads-feed-update.service
-sudo systemctl daemon-reload
-```
-
-به‌روزرسانی geodata یا Sanaei با این timer انجام نمی‌شود.
 
 ## آزمون محلی
 

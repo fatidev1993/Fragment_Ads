@@ -199,7 +199,7 @@ if (( SERVICE_WAS_ACTIVE == 1 )); then
 fi
 
 SUCCESS=1
-printf 'Validated ads feed synchronized to Sanaei; updates remain manual.\n'
+printf 'Validated ads feed synchronized to Sanaei.\n'
 if (( SERVICE_WAS_ACTIVE == 0 )); then
     printf 'x-ui was inactive and remains stopped; the candidate was validated without restarting it.\n'
 fi

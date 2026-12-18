@@ -99,6 +99,11 @@ case "$(uname -m)" in
     *) die "Only x86_64 and ARM64 Ubuntu servers are supported." ;;
 esac
 
+if systemctl cat fragment-ads-feed-update.timer >/dev/null 2>&1; then
+    systemctl disable --now fragment-ads-feed-update.timer \
+        || die "Could not stop the existing feed timer before validating the saved feed."
+fi
+
 for path in /usr/local/x-ui /usr/bin/x-ui \
     /etc/systemd/system/x-ui.service /usr/lib/systemd/system/x-ui.service \
     /lib/systemd/system/x-ui.service; do
@@ -343,6 +348,7 @@ if (( EXISTING == 0 || RESUME_PARTIAL == 1 )); then
 else
     bash /usr/local/sbin/fragment-ads-update-feed
 fi
+/usr/local/sbin/fragment-ads-enable-feed-timer
 
 if (( EXISTING == 0 || RESUME_PARTIAL == 1 )); then
     panel_settings="$(/usr/local/x-ui/x-ui setting -show true 2>/dev/null)" \

@@ -18,4 +18,4 @@ install -o root -g root -m 0644 \
     /etc/systemd/system/fragment-ads-feed-update.timer
 systemctl daemon-reload
 systemctl enable --now fragment-ads-feed-update.timer
-printf 'Optional five-minute feed timer enabled. Disable with: systemctl disable --now fragment-ads-feed-update.timer\n'
+printf 'Feed timer enabled (default interval: three minutes). Disable with: systemctl disable --now fragment-ads-feed-update.timer\n'

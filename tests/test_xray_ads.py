@@ -869,6 +869,41 @@ class StorageAndDatabaseTests(unittest.TestCase):
         self.assertLess(print_username, print_password)
         self.assertIn("Existing panel credentials were not changed.", script)
 
+    def test_feed_timer_defaults_to_three_minutes_and_activates_after_sync(self):
+        root = Path(__file__).resolve().parents[1]
+        timer = (root / "systemd" / "fragment-ads-feed-update.timer").read_text(
+            encoding="utf-8"
+        )
+        script = (root / "install.sh").read_text(encoding="utf-8")
+        timer_helper = (root / "scripts" / "enable-feed-timer.sh").read_text(
+            encoding="utf-8"
+        )
+
+        timer_settings = [
+            line.split("=", maxsplit=1)
+            for line in timer.splitlines()
+            if line.startswith(("OnBootSec=", "OnUnitActiveSec="))
+        ]
+        self.assertEqual(
+            timer_settings,
+            [["OnBootSec", "3min"], ["OnUnitActiveSec", "3min"]],
+        )
+        timer_disable = script.index(
+            "systemctl disable --now fragment-ads-feed-update.timer"
+        )
+        feed_sync = script.index(
+            "bash /usr/local/sbin/fragment-ads-update-feed"
+        )
+        timer_enable = script.rindex(
+            "/usr/local/sbin/fragment-ads-enable-feed-timer"
+        )
+        self.assertLess(timer_disable, feed_sync)
+        self.assertLess(feed_sync, timer_enable)
+        self.assertIn("set -Eeuo pipefail", script)
+        self.assertIn(
+            "systemctl enable --now fragment-ads-feed-update.timer", timer_helper
+        )
+
     def test_installer_resumes_missing_default_template_without_reinstalling(self):
         root = Path(__file__).resolve().parents[1]
         script = (root / "install.sh").read_text(encoding="utf-8")

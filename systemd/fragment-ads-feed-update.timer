@@ -1,9 +1,9 @@
 [Unit]
-Description=Synchronize the Fragment Ads feed every five minutes
+Description=Synchronize the Fragment Ads feed every three minutes
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=5min
+OnBootSec=3min
+OnUnitActiveSec=3min
 Persistent=true
 Unit=fragment-ads-feed-update.service
 
