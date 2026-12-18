@@ -860,6 +860,18 @@ class StorageAndDatabaseTests(unittest.TestCase):
         self.assertIn("--template-fallback", update_script)
         self.assertIn("--insert-if-missing", update_script)
 
+    def test_installer_installs_executable_helper_for_update_utilities(self):
+        root = Path(__file__).resolve().parents[1]
+        installer_script = (root / "install.sh").read_text(encoding="utf-8")
+        for name in ("update-feed.sh", "update-geodata.sh"):
+            update_script = (root / "scripts" / name).read_text(encoding="utf-8")
+            self.assertIn('[[ -x "${HELPER}"', update_script)
+        self.assertIn(
+            'install -o root -g root -m 0755 "${HELPER}" '
+            "/usr/local/lib/fragment-ads/xray_ads.py",
+            installer_script,
+        )
+
     def test_existing_panel_xray_version_gate(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             xray = Path(temp_dir) / "xray"
