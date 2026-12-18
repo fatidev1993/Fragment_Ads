@@ -903,6 +903,15 @@ class StorageAndDatabaseTests(unittest.TestCase):
         self.assertIn(
             "systemctl enable --now fragment-ads-feed-update.timer", timer_helper
         )
+        self.assertIn(
+            "fetches the saved source URL every three minutes and validates the feed",
+            timer_helper,
+        )
+        self.assertIn("A valid changed feed replaces the ads outbound list", timer_helper)
+        self.assertIn(
+            "An unchanged feed alone does not trigger a config update or restart",
+            timer_helper,
+        )
 
     def test_installer_resumes_missing_default_template_without_reinstalling(self):
         root = Path(__file__).resolve().parents[1]

@@ -18,4 +18,4 @@ install -o root -g root -m 0644 \
     /etc/systemd/system/fragment-ads-feed-update.timer
 systemctl daemon-reload
 systemctl enable --now fragment-ads-feed-update.timer
-printf 'Feed timer enabled (default interval: three minutes). Disable with: systemctl disable --now fragment-ads-feed-update.timer\n'
+printf 'Feed timer enabled: systemd fetches the saved source URL every three minutes and validates the feed. A valid changed feed replaces the ads outbound list. An unchanged feed alone does not trigger a config update or restart; separate Xray-template changes may still apply. Disable with: systemctl disable --now fragment-ads-feed-update.timer\n'
