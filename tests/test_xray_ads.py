@@ -4,11 +4,13 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from shutil import copyfile
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -40,6 +42,49 @@ def feed_doc():
         "outbounds": [endpoint(i) for i in range(1, 6)]
         + [{"protocol": "blackhole", "tag": "ignored-untrusted-outbound"}],
         "policy": {"system": {"statsInboundUplink": True}},
+    }
+
+
+def legacy_config(index, redirect="8.8.8.8:443"):
+    return {
+        "log": {"loglevel": "debug"},
+        "inbounds": [{"tag": "untrusted-inbound", "port": 1080}],
+        "routing": {"rules": [{"outboundTag": "untrusted"}]},
+        "mux": {"enabled": True},
+        "outbounds": [
+            {
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [
+                        {
+                            "address": f"vless-{index}.example.net",
+                            "port": 443,
+                            "users": [
+                                {
+                                    "id": f"00000000-0000-4000-8000-{index:012d}",
+                                    "encryption": "none",
+                                    "flow": "",
+                                    "level": 0,
+                                }
+                            ],
+                        }
+                    ]
+                },
+                "streamSettings": {
+                    "network": "tcp",
+                    "tcpSettings": {"header": {"type": "none"}},
+                    "sockopt": {"dialerProxy": "legacy-vless-transport"},
+                },
+            },
+            {
+                "tag": "legacy-vless-transport",
+                "protocol": "freedom",
+                "settings": {"redirect": redirect},
+            },
+            {"tag": "direct", "protocol": "freedom", "settings": {}},
+            {"tag": "blocked", "protocol": "blackhole", "settings": {}},
+        ],
     }
 
 
@@ -86,6 +131,60 @@ class FeedValidationTests(unittest.TestCase):
         self.assertNotIn("inbounds", json.dumps(result))
         self.assertNotIn("routing", json.dumps(result))
         self.assertNotIn("ignored-untrusted-outbound", json.dumps(result))
+
+    def test_builds_exact_full_config_feed_with_safe_dialer_dependency(self):
+        built = installer.parse_feed(
+            json.dumps([legacy_config(index) for index in range(1, 6)]).encode()
+        )
+
+        self.assertEqual(len(built), 10)
+        transports = [item for item in built if item["tag"].startswith("ads-transport-")]
+        proxies = [item for item in built if item["tag"].startswith("ads-egress-")]
+        self.assertEqual(len(transports), 5)
+        self.assertEqual(len(proxies), 5)
+        self.assertTrue(all(item["settings"] == {"redirect": "8.8.8.8:443"} for item in transports))
+        for index, outbound in enumerate(proxies, start=1):
+            self.assertEqual(
+                outbound["streamSettings"]["sockopt"]["dialerProxy"],
+                f"ads-transport-{index}",
+            )
+            self.assertEqual(outbound["streamSettings"]["security"], "none")
+        serialized = json.dumps(built)
+        for ignored in ("untrusted-inbound", '"routing"', '"log"', '"mux"', '"tag": "direct"', '"tag": "blocked"'):
+            self.assertNotIn(ignored, serialized)
+
+    def test_full_config_feed_rejects_redirect_variation_and_private_targets(self):
+        payload = [legacy_config(index) for index in range(1, 6)]
+        payload[4]["outbounds"][1]["settings"]["redirect"] = "9.9.9.9:443"
+        with self.assertRaisesRegex(installer.ConfigError, "one consistent IPv4:port"):
+            installer.parse_feed(json.dumps(payload).encode())
+
+        payload = [legacy_config(index) for index in range(1, 6)]
+        payload[0]["outbounds"][1]["settings"]["redirect"] = "127.0.0.1:443"
+        with self.assertRaisesRegex(installer.ConfigError, "public IPv4"):
+            installer.parse_feed(json.dumps(payload).encode())
+
+        payload = [legacy_config(index) for index in range(1, 6)]
+        payload[0]["outbounds"][1]["settings"]["redirect"] = "8.8.8.8:65536"
+        with self.assertRaisesRegex(installer.ConfigError, "public IPv4"):
+            installer.parse_feed(json.dumps(payload).encode())
+
+    def test_full_config_feed_rejects_wrong_dialer_and_duplicate_dependency(self):
+        payload = [legacy_config(index) for index in range(1, 6)]
+        payload[0]["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"] = "other"
+        with self.assertRaisesRegex(installer.ConfigError, "unexpected dialer"):
+            installer.parse_feed(json.dumps(payload).encode())
+
+        payload = [legacy_config(index) for index in range(1, 6)]
+        payload[0]["outbounds"].append(
+            {
+                "tag": "legacy-vless-transport",
+                "protocol": "freedom",
+                "settings": {"redirect": "8.8.8.8:443"},
+            }
+        )
+        with self.assertRaisesRegex(installer.ConfigError, "duplicate outbound tags"):
+            installer.parse_feed(json.dumps(payload).encode())
 
     def test_requires_exactly_five_vless_outbounds(self):
         for count in (4, 6):
@@ -147,7 +246,12 @@ class RoutingTests(unittest.TestCase):
         rules = result["routing"]["rules"]
         private_index = next(i for i, item in enumerate(rules) if item.get("ip") == ["geoip:private"])
         torrent_index = next(i for i, item in enumerate(rules) if item.get("protocol") == ["bittorrent"])
-        social_index = next(i for i, item in enumerate(rules) if item.get("domain") == ["ext:ads_geosite.dat:social"])
+        social_index = next(
+            i
+            for i, item in enumerate(rules)
+            if item.get("domain")
+            == ["ext:ads_geosite.dat:CATEGORY-SOCIAL-MEDIA-NON-CN"]
+        )
         ads_index = next(
             i for i, item in enumerate(rules)
             if any("CATEGORY-ADS-ALL" in value for value in item.get("domain", []))
@@ -155,20 +259,108 @@ class RoutingTests(unittest.TestCase):
         example_index = rules.index(
             {"domain": ["domain:example.org"], "outboundTag": "direct", "type": "field"}
         )
-        fallback_index = next(i for i, item in enumerate(rules) if not installer._has_match(item))
 
         self.assertLess(private_index, social_index)
         self.assertLess(torrent_index, social_index)
         self.assertLess(social_index, ads_index)
         self.assertLess(ads_index, example_index)
-        self.assertLess(ads_index, fallback_index)
-        self.assertEqual(rules[fallback_index]["outboundTag"], "direct")
+        self.assertEqual(result["routing"]["finalTag"], "direct")
+        self.assertFalse(any(not installer._has_match(item) for item in rules))
         self.assertEqual(rules[ads_index]["balancerTag"], installer.BALANCER_TAG)
+        self.assertTrue(
+            all(
+                any(
+                    rule.get("domain")
+                    == [f"ext:ads_geosite.dat:{category}"]
+                    and rule.get("outboundTag") == "blocked"
+                    for rule in rules
+                )
+                for category in (
+                    *installer.SOCIAL_GEOSITE_CATEGORIES,
+                    installer.TELEGRAM_GEOSITE_CATEGORY,
+                )
+            )
+        )
         self.assertEqual(result["routing"]["balancers"][0]["selector"], ["ads-egress-"])
         self.assertEqual(result["routing"]["balancers"][0]["strategy"], {"type": "random"})
         self.assertEqual(result["outbounds"][0]["tag"], "direct")
         self.assertEqual(len([item for item in result["outbounds"] if item.get("protocol") == "vless"]), 5)
         self.assertEqual(result["outbounds"][2]["tag"], "custom-egress")
+
+    def test_full_config_dependency_chain_keeps_ads_only_routing(self):
+        endpoints = installer.parse_feed(
+            json.dumps([legacy_config(index) for index in range(1, 6)]).encode()
+        )
+        candidate = installer.prepare_template(template_fixture(), endpoints)
+        by_tag = {item["tag"]: item for item in candidate["outbounds"] if "tag" in item}
+        vless_outbounds = [
+            item for item in candidate["outbounds"] if item.get("protocol") == "vless"
+        ]
+        transport_outbounds = [
+            item
+            for item in candidate["outbounds"]
+            if item.get("tag", "").startswith("ads-transport-")
+        ]
+        ads_rule = next(
+            rule
+            for rule in candidate["routing"]["rules"]
+            if any("CATEGORY-ADS-ALL" in domain for domain in rule.get("domain", []))
+        )
+
+        self.assertEqual(len(vless_outbounds), 5)
+        self.assertEqual(len(transport_outbounds), 5)
+        self.assertTrue(
+            all(
+                by_tag[item["streamSettings"]["sockopt"]["dialerProxy"]]["protocol"]
+                == "freedom"
+                for item in vless_outbounds
+            )
+        )
+        self.assertEqual(ads_rule["balancerTag"], installer.BALANCER_TAG)
+        self.assertEqual(candidate["routing"]["finalTag"], "direct")
+
+    @unittest.skipUnless(
+        os.environ.get("FRAGMENT_ADS_XRAY_BIN")
+        and os.environ.get("FRAGMENT_ADS_XRAY_DATA_DIR"),
+        "set FRAGMENT_ADS_XRAY_BIN and FRAGMENT_ADS_XRAY_DATA_DIR for official Xray validation",
+    )
+    def test_full_config_candidate_passes_official_xray_run_test(self):
+        xray_bin = Path(os.environ["FRAGMENT_ADS_XRAY_BIN"])
+        data_dir = Path(os.environ["FRAGMENT_ADS_XRAY_DATA_DIR"])
+        endpoints = installer.parse_feed(
+            json.dumps([legacy_config(index) for index in range(1, 6)]).encode()
+        )
+        template = template_fixture()
+        template["outbounds"].append(
+            {"protocol": "freedom", "settings": {}, "tag": "api"}
+        )
+        candidate = installer.prepare_template(template, endpoints)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_dir = Path(temp_dir)
+            for name in (
+                "geoip.dat",
+                "geosite.dat",
+                "ads_geosite.dat",
+                "ads_geoip.dat",
+            ):
+                source = data_dir / name
+                self.assertTrue(source.is_file(), f"missing Xray test data: {name}")
+                copyfile(source, config_dir / name)
+            staged_xray = config_dir / xray_bin.name
+            copyfile(xray_bin, staged_xray)
+            config_path = config_dir / "config.json"
+            config_path.write_text(json.dumps(candidate), encoding="utf-8")
+            result = subprocess.run(
+                [str(staged_xray), "run", "-test", "-config", str(config_path)],
+                cwd=config_dir,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_policy_is_idempotent_and_preserves_non_ads_routes(self):
         first = installer.prepare_template(template_fixture(), installer.parse_feed(json.dumps(feed_doc()).encode()))
@@ -212,7 +404,10 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(
             any(
                 rule.get("outboundTag") == "block"
-                and any(value.endswith(":social") for value in rule.get("domain", []))
+                and any(
+                    value.endswith(":CATEGORY-SOCIAL-MEDIA-NON-CN")
+                    for value in rule.get("domain", [])
+                )
                 for rule in result["routing"]["rules"]
             )
         )
@@ -274,10 +469,47 @@ class StorageAndDatabaseTests(unittest.TestCase):
 
     def test_geodata_parser_requires_exact_category_records(self):
         entry = lambda name: bytes_field(1, name.encode()) + bytes_field(2, b"\x0a\x01x")
-        data = b"".join(bytes_field(1, entry(name)) for name in ("CATEGORY-ADS-ALL", "social", "telegram"))
-        self.assertEqual(installer._category_codes(data), {"CATEGORY-ADS-ALL", "social", "telegram"})
+        categories = (
+            "CATEGORY-ADS-ALL",
+            *installer.SOCIAL_GEOSITE_CATEGORIES,
+            installer.TELEGRAM_GEOSITE_CATEGORY,
+        )
+        data = b"".join(bytes_field(1, entry(name)) for name in categories)
+        self.assertEqual(installer._category_codes(data), set(categories))
         with self.assertRaises(installer.ConfigError):
-            installer._category_codes(bytes_field(1, entry("social")) + bytes_field(1, entry("social")))
+            installer._category_codes(
+                bytes_field(1, entry("TELEGRAM"))
+                + bytes_field(1, entry("TELEGRAM"))
+            )
+
+    def test_geodata_refresh_accepts_current_case_insensitive_category_names(self):
+        entry = lambda name: bytes_field(1, name.encode()) + bytes_field(2, b"\x0a\x01x")
+        site_categories = (
+            "CATEGORY-ADS-ALL",
+            *installer.SOURCE_SOCIAL_GEOSITE_CATEGORIES,
+            "TELEGRAM",
+        )
+        site = b"".join(bytes_field(1, entry(name)) for name in site_categories)
+        ip_data = bytes_field(1, entry("TELEGRAM"))
+        site_sum = f"{hashlib.sha256(site).hexdigest()}  geosite.dat\n".encode()
+        ip_sum = f"{hashlib.sha256(ip_data).hexdigest()}  geoip.dat\n".encode()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.object(
+                installer,
+                "_read_url",
+                side_effect=[site, site_sum, ip_data, ip_sum],
+            ):
+                installer.refresh_geodata(Path(temp_dir))
+            normalized_site = (Path(temp_dir) / "ads_geosite.dat").read_bytes()
+            normalized_categories = installer._category_codes(normalized_site)
+            self.assertIn(
+                "CATEGORY-SOCIAL-MEDIA-NON-CN", normalized_categories
+            )
+            self.assertNotIn(
+                "CATEGORY-SOCIAL-MEDIA-!CN", normalized_categories
+            )
+            self.assertEqual((Path(temp_dir) / "ads_geoip.dat").read_bytes(), ip_data)
 
     def test_release_extractor_rejects_archive_traversal(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -292,6 +524,47 @@ class StorageAndDatabaseTests(unittest.TestCase):
             with self.assertRaisesRegex(installer.ConfigError, "unsafe path"):
                 installer.extract_release(archive, destination, "amd64")
             self.assertFalse((root / "escape").exists())
+
+    def test_release_verifier_accepts_github_asset_digest(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            archive = Path(temp_dir) / "x-ui-linux-amd64.tar.gz"
+            payload = b"official release fixture"
+            archive.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+
+            installer.verify_release_file(
+                archive, None, archive.name, f"sha256:{digest}"
+            )
+            with self.assertRaisesRegex(installer.ConfigError, "digest did not match"):
+                installer.verify_release_file(
+                    archive, None, archive.name, "0" * 64
+                )
+            with self.assertRaisesRegex(installer.ConfigError, "digest is invalid"):
+                installer.verify_release_file(archive, None, archive.name, "invalid")
+
+    def test_existing_panel_xray_version_gate(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            xray = Path(temp_dir) / "xray"
+            xray.write_bytes(b"fixture")
+            with mock.patch.object(
+                installer.subprocess,
+                "run",
+                return_value=mock.Mock(
+                    returncode=0, stdout="Xray 26.6.27 release", stderr=""
+                ),
+            ):
+                installer.check_xray_compatibility(xray)
+            with mock.patch.object(
+                installer.subprocess,
+                "run",
+                return_value=mock.Mock(
+                    returncode=0, stdout="Xray 26.7.11 release", stderr=""
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    installer.ConfigError, "Refusing to downgrade or modify"
+                ):
+                    installer.check_xray_compatibility(xray)
 
     def test_release_extractor_accepts_only_expected_regular_files(self):
         with tempfile.TemporaryDirectory() as temp_dir:

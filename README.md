@@ -15,15 +15,15 @@ less install.sh
 sudo bash install.sh
 ```
 
-نصب‌گر فقط روی Ubuntu مجهز به systemd و معماری‌های `x86_64` یا `ARM64` ادامه می‌دهد. در نصب تازه، آخرین انتشار پایدار رسمی Sanaei از GitHub دریافت و SHA-256 آن پیش از استخراج کنترل می‌شود؛ مسیرهای archive نیز پیش از استخراج بررسی می‌شوند. مشخصات ورود پنل تازه به‌طور تصادفی ساخته و root-only در `/etc/x-ui/panel-credentials.env` ذخیره می‌شوند. نصب موجود باید ساختار، دیتابیس، template و سرویس سازگار داشته باشد؛ در غیر این صورت نصب‌گر بدون overwrite متوقف می‌شود. نصب یا ارتقای Sanaei موجود انجام نمی‌شود.
+نصب‌گر فقط روی Ubuntu مجهز به systemd، Python 3.10+ و معماری‌های `x86_64` یا `ARM64` ادامه می‌دهد. نصب تازه به Sanaei `v3.4.2` (با Xray-core `v26.6.27`) pin شده است: core از `v26.7.11` به بعد VLESS بدون TLS به مقصد عمومی را رد می‌کند و `v3.5.0` به بعد از آن core جدیدتر استفاده می‌کند. نسخهٔ pin‌شده عمداً برای feedهای public no-TLS است؛ archive رسمی از GitHub دریافت و SHA-256 آن با digest منتشرشده در GitHub Releases API کنترل می‌شود، سپس مسیرهای archive نیز بررسی می‌شوند. مشخصات ورود پنل تازه به‌طور تصادفی ساخته و root-only در `/etc/x-ui/panel-credentials.env` ذخیره می‌شوند. نصب موجود باید ساختار، دیتابیس، template، سرویس و Xray سازگار داشته باشد؛ در غیر این صورت نصب‌گر پیش از تغییر فایل‌ها متوقف می‌شود. نسخهٔ موجود Xray `v26.7.11` یا جدیدتر را downgrade نمی‌کنیم؛ پیام خطا درخواست نصب تازه با نسخهٔ pin‌شده یا تصمیم جداگانه برای downgrade می‌دهد. نصب یا ارتقای Sanaei موجود انجام نمی‌شود.
 
 پس از شروع، فقط نشانی HTTPS فایل JSON روی پورت 443 به‌شکل ورودی مخفی پرسیده می‌شود؛ پراکسی، SOCKS یا HTTP prompt ندارد. لینک در خروجی یا log چاپ نمی‌شود و با مجوز root-only در `/etc/x-ui/ads-feed.url` ذخیره می‌شود. URL باید به نشانی عمومی resolve شود؛ میزبان محلی، خصوصی یا link-local پذیرفته نمی‌شود.
 
 ## قالب و اعتبارسنجی feed
 
-Feed باید JSON معتبر UTF-8 و شامل دقیقاً پنج VLESS outbound باشد؛ فهرست می‌تواند مستقیماً ریشهٔ JSON باشد یا در ویژگی `outbounds` قرار گیرد. از هر outbound فقط مشخصات مجاز سرور، UUID، encryption/flow، transport و security استخراج می‌شود. سایر کلیدها و outboundهای غیر-VLESS به Xray منتقل نمی‌شوند؛ `inbounds`، `routing`، redirect، socket/dialer dependency و `proxySettings` از feed پذیرفته یا اجرا نمی‌شوند.
+Feed باید JSON معتبر UTF-8 و شامل دقیقاً پنج endpoint باشد؛ قالب سادهٔ پنج VLESS outbound در ریشه یا ویژگی `outbounds` پذیرفته می‌شود. قالب config کامل نیز فقط به‌صورت آرایهٔ دقیقاً پنج config Xray در ریشه پذیرفته می‌شود: هر config باید یک VLESS با tag برابر `proxy` و یک freedom با tag برابر `legacy-vless-transport` داشته باشد. در این قالب، تنها `settings.redirect` از dependency پذیرفته می‌شود؛ باید IPv4 عمومی با پورت معتبر باشد و مقدار هر پنج مورد یکسان باشد. VLESS باید به همین dependency با `sockopt.dialerProxy` اشاره کند و از TCP با header نوع `none` استفاده کند. فقط endpointهای whitelistشده ساخته می‌شوند؛ `inbounds`، `routing`، log، mux، outboundهای دیگر و هر تنظیم دلخواه دیگری از configهای ورودی وارد Xray نمی‌شوند.
 
-نسخهٔ فعلی فقط یک سرور و یک user برای هر VLESS outbound و transportهای TCP، WebSocket یا gRPC با security نوع none، TLS یا REALITY را می‌پذیرد. رمزگذاری VLESS باید `none` باشد؛ TLS ناامن، flow/transport نامعتبر، JSON خراب، UUID نامعتبر و تعداد endpoint متفاوت از پنج باعث توقف می‌شود. برای حفظ fail-closed، فیلدهای ناسازگار یا dependencyهای مبهم را به‌صورت دستی به تنظیمات اضافه نکنید.
+برای هر endpoint فقط یک سرور و یک user پذیرفته می‌شود؛ رمزگذاری VLESS باید `none` باشد. در قالب config کامل، حذف security معادل `none` است. این نیاز به pin نسخه مربوط به محدودیت Xray برای VLESS عمومی بدون TLS است، نه قابلیت پنل Sanaei. TLS ناامن، flow/transport نامعتبر، JSON خراب، UUID نامعتبر، dependency ناسازگار و تعداد endpoint متفاوت از پنج باعث توقف می‌شود. قالب ساده همچنان TCP، WebSocket یا gRPC با security نوع none، TLS یا REALITY را می‌پذیرد.
 
 پس از اعتبارسنجی کامل، JSON خام در `/opt/xui-egress/feed.json` با مجوز `0600` ذخیره می‌شود. UUIDهای استخراج‌شده فقط در فایل‌های موقت root-only و دیتابیس Sanaei در `/etc/x-ui/x-ui.db` قرار می‌گیرند. URL، JSON feed، UUID یا جزئیات پاسخ feed در خروجی/log چاپ نمی‌شود. از کپی‌کردن feed یا UUID در issue، README یا commit عمومی خودداری کنید.
 
@@ -37,7 +37,7 @@ Feed باید JSON معتبر UTF-8 و شامل دقیقاً پنج VLESS outbou
 - inboundهای جدیدی که بعداً در پنل می‌سازید به‌طور خودکار از این تغییرات ارث نمی‌برند؛ برای مسیریابی دامنه‌ای، sniffing را در تنظیمات همان inbound فعال کنید.
 - UDP/QUIC تضمین نمی‌شود؛ پشتیبانی آن به transport/security واقعی endpointها و نسخهٔ Xray وابسته است. نصب‌گر عمداً UDP را مفروض نمی‌گیرد.
 
-Geodata تبلیغات و social از Chocolate4U گرفته می‌شود و `CATEGORY-ADS-ALL`, `social` و `telegram` در geosite و `telegram` در geoip باید موجود باشند. SHA-256 sidecar همان انتشار، پیش از استفاده بررسی می‌شود؛ checksum ناموجود/نامعتبر یا دستهٔ مفقود باعث توقف می‌شود. فایل‌های پایهٔ geoip/geosite Sanaei نیز برای محافظ‌های داخلی در کنار فایل‌های Chocolate4U باقی می‌مانند.
+Geodata تبلیغات و social از Chocolate4U گرفته می‌شود. نصب‌گر دسته‌های upstream شامل `CATEGORY-ADS-ALL`، `CATEGORY-SOCIAL-MEDIA-!CN`، `CATEGORY-SOCIAL-MEDIA-CN`، `CATEGORY-SOCIAL-MEDIA-IR` و `TELEGRAM` را در geosite و `TELEGRAM` را در geoip بررسی می‌کند؛ بررسی نام دسته‌ها نسبت به بزرگی/کوچکی حروف حساس نیست. چون Xray `!` را در نام دستهٔ ext نمی‌پذیرد، پس از بررسی checksum، نام `CATEGORY-SOCIAL-MEDIA-!CN` در نسخهٔ محلی geosite به `CATEGORY-SOCIAL-MEDIA-NON-CN` تبدیل می‌شود؛ رکوردها و دامنه‌های آن تغییر نمی‌کنند. SHA-256 sidecar upstream پیش از این تبدیل بررسی می‌شود؛ checksum ناموجود/نامعتبر یا دستهٔ مفقود باعث توقف می‌شود. فایل‌های پایهٔ geoip/geosite Sanaei نیز برای محافظ‌های داخلی در کنار فایل‌های Chocolate4U باقی می‌مانند.
 
 ## به‌روزرسانی دستی
 
@@ -85,9 +85,11 @@ sudo systemctl daemon-reload
 
 ## آزمون محلی
 
-آزمون‌ها فقط ساختار/قواعد و رفتار پایگاه داده را با دادهٔ آزمایشی بررسی می‌کنند و به سرور یا feed واقعی وصل نمی‌شوند:
+آزمون‌ها فقط ساختار/قواعد و رفتار پایگاه داده را با دادهٔ آزمایشی بررسی می‌کنند و به سرور یا feed واقعی وصل نمی‌شوند. برای اجرای اختیاری اعتبارسنجی integration با Xray رسمی `v26.6.27`، مسیر executable و پوشه‌ای شامل `geoip.dat`, `geosite.dat`, `ads_geosite.dat`, `ads_geoip.dat` را در متغیرهای محیطی زیر قرار دهید؛ آزمون config ساخته‌شده از fixture را با `xray run -test` بررسی می‌کند:
 
 ```bash
+export FRAGMENT_ADS_XRAY_BIN=/path/to/xray
+export FRAGMENT_ADS_XRAY_DATA_DIR=/path/to/geodata
 python3 -m unittest discover -s tests -v
 bash -n install.sh scripts/update-feed.sh scripts/update-geodata.sh scripts/enable-feed-timer.sh
 ```

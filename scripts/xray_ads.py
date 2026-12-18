@@ -16,6 +16,7 @@ import socket
 import sqlite3
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import tarfile
@@ -35,14 +36,35 @@ GEOSITE_URL = (
 GEOIP_URL = (
     "https://raw.githubusercontent.com/Chocolate4U/Iran-v2ray-rules/release/geoip.dat"
 )
-MANAGED_TAGS = {f"ads-egress-{index}" for index in range(1, 6)}
+MANAGED_TAGS = {
+    *(f"ads-egress-{index}" for index in range(1, 6)),
+    *(f"ads-transport-{index}" for index in range(1, 6)),
+}
 BALANCER_TAG = "ads-balancer"
+LEGACY_DIALER_TAG = "legacy-vless-transport"
+SOCIAL_GEOSITE_CATEGORIES = (
+    "CATEGORY-SOCIAL-MEDIA-NON-CN",
+    "CATEGORY-SOCIAL-MEDIA-CN",
+    "CATEGORY-SOCIAL-MEDIA-IR",
+)
+SOURCE_SOCIAL_GEOSITE_CATEGORIES = (
+    "CATEGORY-SOCIAL-MEDIA-!CN",
+    "CATEGORY-SOCIAL-MEDIA-CN",
+    "CATEGORY-SOCIAL-MEDIA-IR",
+)
+TELEGRAM_GEOSITE_CATEGORY = "TELEGRAM"
+TELEGRAM_GEOIP_CATEGORY = "TELEGRAM"
 MANAGED_GEOSITE = {
     "ext:ads_geosite.dat:CATEGORY-ADS-ALL",
+    *(f"ext:ads_geosite.dat:{category}" for category in SOCIAL_GEOSITE_CATEGORIES),
+    f"ext:ads_geosite.dat:{TELEGRAM_GEOSITE_CATEGORY}",
     "ext:ads_geosite.dat:social",
     "ext:ads_geosite.dat:telegram",
 }
-MANAGED_GEOIP = {"ext:ads_geoip.dat:telegram"}
+MANAGED_GEOIP = {
+    f"ext:ads_geoip.dat:{TELEGRAM_GEOIP_CATEGORY}",
+    "ext:ads_geoip.dat:telegram",
+}
 LEGACY_ADS_TAGS = {"ads-proxy"}
 LEGACY_GEOIP = {"ext:telegram_geoip.dat:telegram"}
 HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
@@ -310,18 +332,29 @@ def _transport_settings(network: str, value: dict[str, Any]) -> dict[str, Any]:
     return {"grpcSettings": result}
 
 
-def _build_vless(record: Any, index: int) -> dict[str, Any]:
+def _build_vless(
+    record: Any,
+    index: int,
+    *,
+    expected_dialer: str | None = None,
+    output_dialer: str | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
     if not isinstance(record, dict) or record.get("protocol") != "vless":
         _fail(f"Feed entry {index} is not a VLESS outbound.")
+    if strict and set(record) - {"tag", "protocol", "settings", "streamSettings"}:
+        _fail(f"Feed entry {index} has unsupported VLESS outbound fields.")
     if "proxySettings" in record:
         _fail(f"Feed entry {index} requires an unsupported proxy dependency.")
     settings = record.get("settings")
-    if not isinstance(settings, dict):
+    if not isinstance(settings, dict) or (strict and set(settings) != {"vnext"}):
         _fail(f"Feed entry {index} has invalid VLESS settings.")
     servers = settings.get("vnext")
     if not isinstance(servers, list) or len(servers) != 1 or not isinstance(servers[0], dict):
         _fail(f"Feed entry {index} must contain exactly one VLESS server.")
     server = servers[0]
+    if strict and set(server) != {"address", "port", "users"}:
+        _fail(f"Feed entry {index} has unsupported VLESS server fields.")
     address = _hostname(server.get("address"), f"Feed entry {index} address")
     port = server.get("port")
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
@@ -330,6 +363,8 @@ def _build_vless(record: Any, index: int) -> dict[str, Any]:
     if not isinstance(users, list) or len(users) != 1 or not isinstance(users[0], dict):
         _fail(f"Feed entry {index} must contain exactly one VLESS user.")
     user = users[0]
+    if strict and set(user) - {"id", "encryption", "flow", "level"}:
+        _fail(f"Feed entry {index} has unsupported VLESS user fields.")
     try:
         identifier = str(uuid.UUID(user.get("id", "")))
     except (ValueError, AttributeError, TypeError):
@@ -338,6 +373,11 @@ def _build_vless(record: Any, index: int) -> dict[str, Any]:
     if encryption != "none":
         _fail(f"Feed entry {index} uses unsupported VLESS encryption.")
     outbound_user: dict[str, Any] = {"id": identifier, "encryption": "none"}
+    if "level" in user:
+        level = user["level"]
+        if not isinstance(level, int) or isinstance(level, bool) or not 0 <= level <= 255:
+            _fail(f"Feed entry {index} VLESS user level is invalid.")
+        outbound_user["level"] = level
     flow = user.get("flow", "")
     if not isinstance(flow, str) or flow not in FLOW_VALUES:
         _fail(f"Feed entry {index} uses an unsupported VLESS flow.")
@@ -347,14 +387,54 @@ def _build_vless(record: Any, index: int) -> dict[str, Any]:
     stream = record.get("streamSettings", {})
     if not isinstance(stream, dict):
         _fail(f"Feed entry {index} streamSettings is invalid.")
-    if "sockopt" in stream:
+    if strict:
+        allowed_stream_fields = {
+            "network", "security", "tcpSettings", "sockopt", "tlsSettings",
+            "realitySettings",
+        }
+        if set(stream) - allowed_stream_fields:
+            _fail(f"Feed entry {index} has unsupported stream settings.")
+        tcp = stream.get("tcpSettings")
+        if (
+            stream.get("network") != "tcp"
+            or not isinstance(tcp, dict)
+            or set(tcp) != {"header"}
+            or tcp.get("header") != {"type": "none"}
+        ):
+            _fail(f"Feed entry {index} must use plain TCP with a none header.")
+        if stream.get("sockopt") != {"dialerProxy": expected_dialer}:
+            _fail(f"Feed entry {index} has an unexpected dialer dependency.")
+        if expected_dialer != LEGACY_DIALER_TAG or not output_dialer:
+            _fail(f"Feed entry {index} has an unsupported dialer dependency.")
+    elif "sockopt" in stream:
         _fail(f"Feed entry {index} uses unsupported socket or dialer settings.")
     network = stream.get("network", "tcp")
     if not isinstance(network, str) or network not in {"tcp", "ws", "grpc"}:
         _fail(f"Feed entry {index} transport is unsupported.")
+    if strict and network != "tcp":
+        _fail(f"Feed entry {index} transport must be TCP.")
     security = stream.get("security", "none")
     if not isinstance(security, str) or security not in {"none", "tls", "reality"}:
         _fail(f"Feed entry {index} security mode is unsupported.")
+    if strict:
+        if security == "tls":
+            tls = stream.get("tlsSettings", {})
+            if (
+                "realitySettings" in stream
+                or not isinstance(tls, dict)
+                or set(tls) - {"serverName", "allowInsecure", "alpn", "fingerprint"}
+            ):
+                _fail(f"Feed entry {index} has unsupported TLS settings.")
+        elif security == "reality":
+            reality = stream.get("realitySettings")
+            if (
+                "tlsSettings" in stream
+                or not isinstance(reality, dict)
+                or set(reality) - {"serverName", "fingerprint", "publicKey", "shortId", "spiderX"}
+            ):
+                _fail(f"Feed entry {index} has unsupported REALITY settings.")
+        elif "tlsSettings" in stream or "realitySettings" in stream:
+            _fail(f"Feed entry {index} has security settings that do not match its mode.")
     outbound: dict[str, Any] = {
         "tag": f"ads-egress-{index}",
         "protocol": "vless",
@@ -369,6 +449,8 @@ def _build_vless(record: Any, index: int) -> dict[str, Any]:
             **_transport_settings(network, stream),
         },
     }
+    if strict:
+        outbound["streamSettings"]["sockopt"] = {"dialerProxy": output_dialer}
     if security == "tls":
         outbound["streamSettings"]["tlsSettings"] = _tls_settings(
             stream.get("tlsSettings", {})
@@ -378,6 +460,66 @@ def _build_vless(record: Any, index: int) -> dict[str, Any]:
             stream.get("realitySettings")
         )
     return outbound
+
+
+def _redirect_target(value: Any, index: int) -> str:
+    if not isinstance(value, str):
+        _fail(f"Feed entry {index} has an invalid legacy redirect.")
+    match = re.fullmatch(r"((?:[0-9]{1,3}\.){3}[0-9]{1,3}):([1-9][0-9]{0,4})", value)
+    if not match:
+        _fail(f"Feed entry {index} redirect must be a public IPv4 address and port.")
+    try:
+        address = ipaddress.IPv4Address(match.group(1))
+        port = int(match.group(2))
+    except ValueError:
+        _fail(f"Feed entry {index} redirect must be a public IPv4 address and port.")
+    if not address.is_global or not 1 <= port <= 65535:
+        _fail(f"Feed entry {index} redirect must be a public IPv4 address and port.")
+    return f"{address}:{port}"
+
+
+def _build_config_entry(document: Any, index: int) -> tuple[dict[str, Any], dict[str, Any], str]:
+    if not isinstance(document, dict) or not isinstance(document.get("outbounds"), list):
+        _fail(f"Feed entry {index} must be a full Xray config with an outbounds array.")
+    outbounds = document["outbounds"]
+    if any(not isinstance(item, dict) for item in outbounds):
+        _fail(f"Feed entry {index} contains an invalid outbound.")
+    tags = [item["tag"] for item in outbounds if isinstance(item.get("tag"), str)]
+    if len(tags) != len(set(tags)):
+        _fail(f"Feed entry {index} contains duplicate outbound tags.")
+
+    named_proxy = [item for item in outbounds if item.get("tag") == "proxy"]
+    if len(named_proxy) != 1 or named_proxy[0].get("protocol") != "vless":
+        _fail(f"Feed entry {index} must contain exactly one proxy VLESS outbound.")
+    if sum(1 for item in outbounds if item.get("protocol") == "vless") != 1:
+        _fail(f"Feed entry {index} contains unexpected additional VLESS outbounds.")
+    dependencies = [
+        item for item in outbounds if item.get("tag") == LEGACY_DIALER_TAG
+    ]
+    if len(dependencies) != 1:
+        _fail(f"Feed entry {index} must contain exactly one legacy transport dependency.")
+    dependency = dependencies[0]
+    if (
+        dependency.get("protocol") != "freedom"
+        or set(dependency) != {"tag", "protocol", "settings"}
+        or not isinstance(dependency.get("settings"), dict)
+        or set(dependency["settings"]) != {"redirect"}
+    ):
+        _fail(f"Feed entry {index} has an unsupported legacy transport dependency.")
+    redirect = _redirect_target(dependency["settings"]["redirect"], index)
+    transport = {
+        "tag": f"ads-transport-{index}",
+        "protocol": "freedom",
+        "settings": {"redirect": redirect},
+    }
+    proxy = _build_vless(
+        named_proxy[0],
+        index,
+        expected_dialer=LEGACY_DIALER_TAG,
+        output_dialer=transport["tag"],
+        strict=True,
+    )
+    return transport, proxy, redirect
 
 
 def parse_feed(payload: bytes) -> list[dict[str, Any]]:
@@ -398,6 +540,23 @@ def parse_feed(payload: bytes) -> list[dict[str, Any]]:
         )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         _fail("The feed is not valid UTF-8 JSON or contains duplicate object keys.")
+    if isinstance(document, list) and any(
+        isinstance(item, dict) and "outbounds" in item for item in document
+    ):
+        if len(document) != 5:
+            _fail("The feed must contain exactly five full Xray configs.")
+        entries = [
+            _build_config_entry(item, index)
+            for index, item in enumerate(document, start=1)
+        ]
+        redirects = {entry[2] for entry in entries}
+        if len(redirects) != 1:
+            _fail("All five legacy redirect dependencies must use one consistent IPv4:port.")
+        return [
+            outbound
+            for transport, proxy, _ in entries
+            for outbound in (transport, proxy)
+        ]
     if isinstance(document, list):
         records = document
     elif isinstance(document, dict) and isinstance(document.get("outbounds"), list):
@@ -485,7 +644,6 @@ def prepare_template(template: Any, endpoints: list[dict[str, Any]]) -> dict[str
     rules = routing.get("rules", [])
     if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
         _fail("The saved Xray routing rules are invalid.")
-    direct_rule = {"type": "field", "outboundTag": "direct"}
     catchall = [
         index for index, rule in enumerate(rules)
         if not _has_match(rule)
@@ -533,14 +691,20 @@ def prepare_template(template: Any, endpoints: list[dict[str, Any]]) -> dict[str
         return False
 
     rules[:] = [rule for rule in rules if not managed_rule(rule)]
+    if catchall:
+        rules[:] = [rule for rule in rules if _has_match(rule)]
     private_indices = [i for i, rule in enumerate(rules) if private_guard(rule)]
     torrent_indices = [i for i, rule in enumerate(rules) if torrent_guard(rule)]
     blocked_rules = [
         {"type": "field", "domain": [f"ext:ads_geosite.dat:{category}"], "outboundTag": blocked_tag}
-        for category in ("social", "telegram")
+        for category in (*SOCIAL_GEOSITE_CATEGORIES, TELEGRAM_GEOSITE_CATEGORY)
     ]
     blocked_rules.append(
-        {"type": "field", "ip": ["ext:ads_geoip.dat:telegram"], "outboundTag": blocked_tag}
+        {
+            "type": "field",
+            "ip": [f"ext:ads_geoip.dat:{TELEGRAM_GEOIP_CATEGORY}"],
+            "outboundTag": blocked_tag,
+        }
     )
     ads_rule = {
         "type": "field",
@@ -549,8 +713,8 @@ def prepare_template(template: Any, endpoints: list[dict[str, Any]]) -> dict[str
     }
     insertion = max(private_indices + torrent_indices) + 1
     rules[insertion:insertion] = blocked_rules + [ads_rule]
-    if not catchall and routing.get("finalTag") is None:
-        rules.append(direct_rule)
+    if routing.get("finalTag") is None:
+        routing["finalTag"] = "direct"
 
     balancers = routing.setdefault("balancers", [])
     if not isinstance(balancers, list):
@@ -716,6 +880,15 @@ def _varint(data: bytes, offset: int) -> tuple[int, int]:
     _fail("Downloaded geodata has an invalid protobuf integer.")
 
 
+def _encode_varint(value: int) -> bytes:
+    encoded = bytearray()
+    while value > 0x7F:
+        encoded.append((value & 0x7F) | 0x80)
+        value >>= 7
+    encoded.append(value)
+    return bytes(encoded)
+
+
 def _protobuf_fields(data: bytes):
     offset = 0
     while offset < len(data):
@@ -744,6 +917,46 @@ def _protobuf_fields(data: bytes):
         else:
             _fail("Downloaded geodata uses an unsupported protobuf wire type.")
         yield number, wire, value
+
+
+def _encode_protobuf_fields(fields: list[tuple[int, int, Any]]) -> bytes:
+    encoded = bytearray()
+    for number, wire, value in fields:
+        encoded += _encode_varint((number << 3) | wire)
+        if wire == 0:
+            encoded += _encode_varint(value)
+        elif wire == 1 or wire == 5:
+            encoded += value
+        elif wire == 2:
+            encoded += _encode_varint(len(value))
+            encoded += value
+        else:
+            _fail("Downloaded geodata uses an unsupported protobuf wire type.")
+    return bytes(encoded)
+
+
+def _rename_geosite_category(data: bytes, old_name: str, new_name: str) -> bytes:
+    old_bytes = old_name.encode("utf-8")
+    new_bytes = new_name.encode("utf-8")
+    categories = _category_codes(data)
+    if old_name not in categories or new_name in categories:
+        _fail("Chocolate4U geosite category cannot be safely normalized.")
+    renamed = 0
+    records: list[tuple[int, int, Any]] = []
+    for number, wire, entry in _protobuf_fields(data):
+        if number == 1 and wire == 2 and isinstance(entry, bytes):
+            fields = list(_protobuf_fields(entry))
+            updated = []
+            for field, field_wire, value in fields:
+                if field == 1 and field_wire == 2 and value == old_bytes:
+                    value = new_bytes
+                    renamed += 1
+                updated.append((field, field_wire, value))
+            entry = _encode_protobuf_fields(updated)
+        records.append((number, wire, entry))
+    if renamed != 1:
+        _fail("Chocolate4U geosite category cannot be safely normalized.")
+    return _encode_protobuf_fields(records)
 
 
 def _category_codes(data: bytes) -> set[str]:
@@ -792,19 +1005,49 @@ def refresh_geodata(output_dir: Path) -> None:
     verify_checksum(ip_data, ip_sum, "geoip.dat")
     site_categories = _category_codes(site)
     ip_categories = _category_codes(ip_data)
-    if not {"CATEGORY-ADS-ALL", "social", "telegram"}.issubset(site_categories):
+    normalized_site = {category.upper() for category in site_categories}
+    normalized_ip = {category.upper() for category in ip_categories}
+    required_social_ads = {
+        "CATEGORY-ADS-ALL",
+        *SOURCE_SOCIAL_GEOSITE_CATEGORIES,
+        TELEGRAM_GEOIP_CATEGORY,
+    }
+    if not required_social_ads.issubset(normalized_site):
         _fail("Chocolate4U geosite data is missing a required category.")
-    if "telegram" not in ip_categories:
+    if TELEGRAM_GEOIP_CATEGORY not in normalized_ip:
         _fail("Chocolate4U geoip data is missing the Telegram category.")
+    for source, target in zip(
+        SOURCE_SOCIAL_GEOSITE_CATEGORIES, SOCIAL_GEOSITE_CATEGORIES
+    ):
+        if source != target:
+            site = _rename_geosite_category(site, source, target)
     _private_write(output_dir / "ads_geosite.dat", site, 0o644)
     _private_write(output_dir / "ads_geoip.dat", ip_data, 0o644)
 
 
-def verify_release_file(path: Path, checksum_path: Path, expected_name: str) -> None:
-    if path.name != expected_name or path.is_symlink() or checksum_path.is_symlink():
+def verify_release_file(
+    path: Path,
+    checksum_path: Path | None,
+    expected_name: str,
+    sha256: str | None = None,
+) -> None:
+    if path.name != expected_name or path.is_symlink():
         _fail("The Sanaei release files are not safe regular files.")
     try:
-        verify_checksum(path.read_bytes(), checksum_path.read_bytes(), expected_name)
+        payload = path.read_bytes()
+        if sha256 is not None:
+            expected_digest = sha256[7:] if sha256.startswith("sha256:") else sha256
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_digest):
+                _fail("The Sanaei release digest is invalid.")
+            actual_digest = hashlib.sha256(payload).hexdigest()
+            if not hmac.compare_digest(actual_digest, expected_digest.lower()):
+                _fail("The Sanaei release SHA-256 digest did not match.")
+        elif checksum_path is not None and not checksum_path.is_symlink():
+            verify_checksum(
+                payload, checksum_path.read_bytes(), expected_name
+            )
+        else:
+            _fail("The Sanaei release checksum is missing or unsafe.")
     except OSError:
         _fail("The Sanaei release archive or checksum could not be read.")
 
@@ -880,10 +1123,39 @@ def generate_panel_credentials(output: Path) -> None:
     )
 
 
-def inspect_existing(root: Path, db: Path, unit: Path) -> None:
+def check_xray_compatibility(xray: Path) -> None:
+    if xray.is_symlink() or not xray.is_file() or not os.access(xray, os.X_OK):
+        _fail("The installed Xray binary is missing or unsafe.")
+    try:
+        version_result = subprocess.run(
+            [str(xray), "version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        _fail("The installed Xray version could not be determined safely.")
+    version_match = re.search(
+        r"\bXray\s+(\d+)\.(\d+)\.(\d+)\b",
+        version_result.stdout + "\n" + version_result.stderr,
+    )
+    if version_result.returncode != 0 or not version_match:
+        _fail("The installed Xray version is unknown; refusing to alter the panel.")
+    xray_version = tuple(int(part) for part in version_match.groups())
+    if xray_version >= (26, 7, 11):
+        _fail(
+            "The installed Xray core rejects public no-TLS VLESS endpoints. "
+            "Refusing to downgrade or modify this panel; use a fresh pinned "
+            "Sanaei v3.4.2 install or choose a separate downgrade plan."
+        )
+
+
+def inspect_existing(root: Path, db: Path, unit: Path, xray: Path) -> None:
     required = (root / "x-ui", root / "x-ui.sh", root / "bin")
     if root.is_symlink() or not all(path.exists() and not path.is_symlink() for path in required):
         _fail("The existing panel installation is incomplete or unsafe.")
+    check_xray_compatibility(xray)
     if db.is_symlink() or not db.is_file():
         _fail("The existing Sanaei database is missing or unsafe.")
     if unit.is_symlink() or not unit.is_file():
@@ -944,7 +1216,9 @@ def main() -> int:
     compare.add_argument("--candidate", type=Path, required=True)
     verify = subparsers.add_parser("verify-release")
     verify.add_argument("--file", type=Path, required=True)
-    verify.add_argument("--checksum", type=Path, required=True)
+    checksum_source = verify.add_mutually_exclusive_group(required=True)
+    checksum_source.add_argument("--checksum", type=Path)
+    checksum_source.add_argument("--sha256")
     verify.add_argument("--name", required=True)
     extract = subparsers.add_parser("extract-release")
     extract.add_argument("--archive", type=Path, required=True)
@@ -971,15 +1245,13 @@ def main() -> int:
         elif args.command == "template-changed":
             print("changed" if template_changed(args.db, args.candidate) else "unchanged")
         elif args.command == "verify-release":
-            verify_release_file(args.file, args.checksum, args.name)
+            verify_release_file(args.file, args.checksum, args.name, args.sha256)
         elif args.command == "extract-release":
             extract_release(args.archive, args.destination, args.arch)
         elif args.command == "panel-credentials":
             generate_panel_credentials(args.output)
         else:
-            inspect_existing(args.root, args.db, args.unit)
-            if args.xray.is_symlink() or not args.xray.is_file() or not os.access(args.xray, os.X_OK):
-                _fail("The installed Xray binary is missing or unsafe.")
+            inspect_existing(args.root, args.db, args.unit, args.xray)
             print("Compatible Sanaei installation detected.")
     except ConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

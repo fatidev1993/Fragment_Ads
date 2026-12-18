@@ -5,6 +5,7 @@ umask 077
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 HELPER="${SCRIPT_DIR}/scripts/xray_ads.py"
 SERVICE="x-ui"
+SANAEI_RELEASE="v3.4.2"
 DB="/etc/x-ui/x-ui.db"
 ASSET_DIR="/opt/xui-egress"
 DROPIN="/etc/systemd/system/x-ui.service.d/20-egress-assets.conf"
@@ -107,8 +108,8 @@ fi
 
 if (( EXISTING == 1 )); then
     command -v python3 >/dev/null || die "Python 3 is required to validate the existing installation."
-    python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' \
-        || die "Python 3.8 or newer is required."
+    python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' \
+        || die "Python 3.10 or newer is required."
     [[ -d /etc/x-ui && ! -L /etc/x-ui && -d /usr/local/x-ui ]] \
         || die "An incomplete existing installation was found; refusing to overwrite it."
     unit_file="$(systemctl show -p FragmentPath --value "${SERVICE}" 2>/dev/null || true)"
@@ -132,23 +133,28 @@ else
     STAGE_DIR="$(mktemp -d /usr/local/.xui-stage.XXXXXX)"
     release_json="${TMP_DIR}/release.json"
     curl --fail --silent --show-error --location --retry 3 \
-        --max-time 60 https://api.github.com/repos/MHSanaei/3x-ui/releases/latest \
+        --max-time 60 \
+        "https://api.github.com/repos/MHSanaei/3x-ui/releases/tags/${SANAEI_RELEASE}" \
         -o "${release_json}"
-    release_tag="$(jq -er '.tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' "${release_json}")" \
-        || die "The official Sanaei API did not return a stable release."
+    release_tag="$(jq -er --arg expected "${SANAEI_RELEASE}" \
+        '.tag_name | select(. == $expected)' "${release_json}")" \
+        || die "The pinned official Sanaei release could not be verified."
     archive_name="x-ui-linux-${RELEASE_ARCH}.tar.gz"
     release_url="$(jq -er --arg name "${archive_name}" \
         '.assets[] | select(.name == $name) | .browser_download_url' "${release_json}")" \
         || die "The official release has no asset for this architecture."
+    release_digest="$(jq -er --arg name "${archive_name}" \
+        '.assets[] | select(.name == $name) | .digest \
+         | select(type == "string" and test("^sha256:[0-9a-f]{64}$")) \
+         | ltrimstr("sha256:")' "${release_json}")" \
+        || die "The pinned Sanaei release has no valid GitHub SHA-256 asset digest."
     expected_url="https://github.com/MHSanaei/3x-ui/releases/download/${release_tag}/${archive_name}"
     [[ "${release_url}" == "${expected_url}" ]] || die "The release asset URL was unexpected."
     curl --fail --silent --show-error --location --retry 3 --max-time 180 \
         "${release_url}" -o "${TMP_DIR}/${archive_name}"
-    curl --fail --silent --show-error --location --retry 3 --max-time 60 \
-        "${expected_url}.sha256" -o "${TMP_DIR}/${archive_name}.sha256"
     python3 "${HELPER}" verify-release \
         --file "${TMP_DIR}/${archive_name}" \
-        --checksum "${TMP_DIR}/${archive_name}.sha256" --name "${archive_name}"
+        --sha256 "${release_digest}" --name "${archive_name}"
     python3 "${HELPER}" extract-release \
         --archive "${TMP_DIR}/${archive_name}" \
         --destination "${STAGE_DIR}" --arch "${RELEASE_ARCH}"
