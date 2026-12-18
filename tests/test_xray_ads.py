@@ -45,7 +45,7 @@ def feed_doc():
     }
 
 
-def legacy_config(index, redirect="8.8.8.8:443"):
+def legacy_config(index, redirect="82.110.230.225:27774"):
     return {
         "log": {"loglevel": "debug"},
         "inbounds": [{"tag": "untrusted-inbound", "port": 1080}],
@@ -76,6 +76,7 @@ def legacy_config(index, redirect="8.8.8.8:443"):
                     "tcpSettings": {"header": {"type": "none"}},
                     "sockopt": {"dialerProxy": "legacy-vless-transport"},
                 },
+                "mux": {"enabled": False, "concurrency": -1},
             },
             {
                 "tag": "legacy-vless-transport",
@@ -142,7 +143,12 @@ class FeedValidationTests(unittest.TestCase):
         proxies = [item for item in built if item["tag"].startswith("ads-egress-")]
         self.assertEqual(len(transports), 5)
         self.assertEqual(len(proxies), 5)
-        self.assertTrue(all(item["settings"] == {"redirect": "8.8.8.8:443"} for item in transports))
+        self.assertTrue(
+            all(
+                item["settings"] == {"redirect": "82.110.230.225:27774"}
+                for item in transports
+            )
+        )
         for index, outbound in enumerate(proxies, start=1):
             self.assertEqual(
                 outbound["streamSettings"]["sockopt"]["dialerProxy"],
@@ -152,6 +158,23 @@ class FeedValidationTests(unittest.TestCase):
         serialized = json.dumps(built)
         for ignored in ("untrusted-inbound", '"routing"', '"log"', '"mux"', '"tag": "direct"', '"tag": "blocked"'):
             self.assertNotIn(ignored, serialized)
+
+    def test_full_config_accepts_only_disabled_vless_mux_metadata(self):
+        payload = [legacy_config(index) for index in range(1, 6)]
+        parsed = installer.parse_feed(json.dumps(payload).encode())
+        self.assertNotIn('"mux"', json.dumps(parsed))
+
+        for invalid_mux in (
+            {"enabled": True, "concurrency": -1},
+            {"enabled": False, "concurrency": 0},
+            {"enabled": False, "concurrency": -1, "xudpConcurrency": 1},
+        ):
+            invalid = [legacy_config(index) for index in range(1, 6)]
+            invalid[0]["outbounds"][0]["mux"] = invalid_mux
+            with self.subTest(mux=invalid_mux), self.assertRaisesRegex(
+                installer.ConfigError, "unsupported VLESS mux settings"
+            ):
+                installer.parse_feed(json.dumps(invalid).encode())
 
     def test_full_config_feed_rejects_redirect_variation_and_private_targets(self):
         payload = [legacy_config(index) for index in range(1, 6)]
@@ -180,7 +203,7 @@ class FeedValidationTests(unittest.TestCase):
             {
                 "tag": "legacy-vless-transport",
                 "protocol": "freedom",
-                "settings": {"redirect": "8.8.8.8:443"},
+                "settings": {"redirect": "82.110.230.225:27774"},
             }
         )
         with self.assertRaisesRegex(installer.ConfigError, "duplicate outbound tags"):

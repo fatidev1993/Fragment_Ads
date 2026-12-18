@@ -363,8 +363,20 @@ def _build_vless(
 ) -> dict[str, Any]:
     if not isinstance(record, dict) or record.get("protocol") != "vless":
         _fail(f"Feed entry {index} is not a VLESS outbound.")
-    if strict and set(record) - {"tag", "protocol", "settings", "streamSettings"}:
+    if strict and set(record) - {
+        "tag", "protocol", "settings", "streamSettings", "mux"
+    }:
         _fail(f"Feed entry {index} has unsupported VLESS outbound fields.")
+    if strict and "mux" in record:
+        mux = record["mux"]
+        if (
+            not isinstance(mux, dict)
+            or set(mux) != {"enabled", "concurrency"}
+            or mux["enabled"] is not False
+            or type(mux["concurrency"]) is not int
+            or mux["concurrency"] != -1
+        ):
+            _fail(f"Feed entry {index} has unsupported VLESS mux settings.")
     if "proxySettings" in record:
         _fail(f"Feed entry {index} requires an unsupported proxy dependency.")
     settings = record.get("settings")
